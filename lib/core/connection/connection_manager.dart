@@ -68,9 +68,10 @@ class ConnectionManager extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> resumeSession(String sessionId) async {
+    // session.resume 接受 session_id 参数，omit_messages: false 返回历史消息
     final result = await rpc.rpc('session.resume', params: {
       'session_id': sessionId,
-      'omit_messages': true,
+      'omit_messages': false,
     });
     return _stringKeyMap(result);
   }

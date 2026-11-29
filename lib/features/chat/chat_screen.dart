@@ -23,19 +23,24 @@ class ChatScreen extends ConsumerStatefulWidget {
 class _ChatScreenState extends ConsumerState<ChatScreen> {
   static const _streamMethods = <String>{
     'message.delta',
+    'message.complete',
     'agent.text_delta',
     'message.update',
   };
 
   final _inputController = TextEditingController();
   final List<ChatMessage> _messages = <ChatMessage>[];
+  final _scrollController = ScrollController();
 
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
-  String? _runtimeId;
   String? _error;
   bool _loading = true;
   bool _sending = false;
   int? _streamingIndex;
+
+  /// resume 返回的短 session_id，用于 submitPrompt
+  /// session.list 返回长 ID (如 local-acd7da52...)，但 resume 返回短 ID (如 60ece405)
+  String? _submitSessionId;
 
   @override
   void initState() {
@@ -70,6 +75,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   void dispose() {
     _eventSubscription?.cancel();
     _inputController.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -104,6 +110,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
 
     return ListView.builder(
+      controller: _scrollController,
       padding: const EdgeInsets.symmetric(vertical: 8),
       itemCount: _messages.length,
       itemBuilder: (context, index) => _buildMessage(_messages[index], index),
@@ -201,38 +208,74 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       return;
     }
 
+    // 事件格式: {"method":"event","params":{"type":"message.delta|message.complete|...","session_id":...,"payload":{...}}}
     final params = _asMap(frame['params']);
-    final nested = _asMap(params['event']);
+    final eventType = params['type']?.toString();
 
-    String? effectiveMethod = method;
-    if (!_streamMethods.contains(effectiveMethod)) {
-      effectiveMethod =
-          params['type']?.toString() ?? nested['type']?.toString();
+    // 检查是否是本会话的事件
+    // 服务器事件可能使用短 ID (resume 返回的) 或长 ID (session_key)
+    final eventSessionId = params['session_id']?.toString();
+    if (eventSessionId != null &&
+        eventSessionId != widget.sessionId &&
+        eventSessionId != _submitSessionId) {
+      return; // 不是本会话的事件，忽略
     }
-    if (effectiveMethod == null || !_streamMethods.contains(effectiveMethod)) {
+
+    if (eventType == null || !_streamMethods.contains(eventType)) {
       return;
     }
 
-    if (!_matchesSession(params) && !_matchesSession(nested)) return;
+    final payload = _asMap(params['payload']);
 
-    final payload = nested.isNotEmpty ? nested : params;
-    final delta = _extractDelta(payload) ?? _extractDelta(params);
-    if (delta == null || delta.isEmpty) return;
+    if (eventType == 'message.delta') {
+      // 流式增量文本
+      final delta = _extractDelta(payload);
+      if (delta == null || delta.isEmpty) return;
 
-    if (!mounted) return;
-    setState(() {
-      final index = _streamingIndex;
-      if (index != null && index < _messages.length) {
-        final current = _messages[index];
-        _messages[index] = ChatMessage(
-          role: current.role,
-          text: current.text + delta,
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        if (index != null && index < _messages.length) {
+          final current = _messages[index];
+          _messages[index] = ChatMessage(
+            role: current.role,
+            text: current.text + delta,
+          );
+        } else {
+          _messages.add(ChatMessage(role: 'assistant', text: delta));
+          _streamingIndex = _messages.length - 1;
+        }
+      });
+      _scrollToBottom();
+    } else if (eventType == 'message.complete') {
+      // 消息完成，替换流式内容为完整文本
+      final completeText = _extractText(payload);
+      if (completeText == null) return;
+
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        if (index != null && index < _messages.length) {
+          _messages[index] = ChatMessage(role: 'assistant', text: completeText);
+        } else {
+          _messages.add(ChatMessage(role: 'assistant', text: completeText));
+        }
+        _streamingIndex = null;
+      });
+      _scrollToBottom();
+    }
+  }
+
+  void _scrollToBottom() {
+    if (_scrollController.hasClients) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
         );
-      } else {
-        _messages.add(ChatMessage(role: 'assistant', text: delta));
-        _streamingIndex = _messages.length - 1;
-      }
-    });
+      });
+    }
   }
 
   Future<void> _resume() async {
@@ -241,19 +284,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       final result = await ref.read(connectionProvider).resumeSession(
             widget.sessionId,
           );
-      final runtime = result['runtime_id'] ?? result['runtimeId'] ?? result['id'];
+      // resume 返回短 session_id，用于 submitPrompt
+      final shortSessionId = result['session_id']?.toString();
+      if (shortSessionId != null && shortSessionId.isNotEmpty) {
+        _submitSessionId = shortSessionId;
+      }
       final rawMessages =
           result['messages'] ?? result['history'] ?? result['result'];
       final messages = _parseMessages(rawMessages);
       if (!mounted) return;
       setState(() {
-        _runtimeId = runtime?.toString();
         _messages
           ..clear()
           ..addAll(messages);
         _streamingIndex = null;
         _error = null;
       });
+      // 加载完历史消息后滚动到底部
+      _scrollToBottom();
     } catch (e) {
       _setError('加载会话失败: $e');
     } finally {
@@ -282,7 +330,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     });
 
     try {
-      await manager.submitPrompt(widget.sessionId, text);
+      // 使用 resume 返回的短 ID，否则回退到 widget.sessionId
+      final sessionId = _submitSessionId ?? widget.sessionId;
+      await manager.submitPrompt(sessionId, text);
     } catch (e) {
       _setError('发送失败: $e');
     } finally {
@@ -292,29 +342,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   void _setError(String message) {
     if (mounted) setState(() => _error = message);
-  }
-
-  bool _matchesSession(Map<String, dynamic> map) {
-    final ids = <String>{};
-    for (final key in const [
-      'session_id',
-      'sessionId',
-      'stored_id',
-      'storedId',
-    ]) {
-      final value = map[key];
-      if (value != null) ids.add(value.toString());
-    }
-    final nested = _asMap(map['message']);
-    for (final key in const ['session_id', 'sessionId', 'stored_id']) {
-      final value = nested[key];
-      if (value != null) ids.add(value.toString());
-    }
-
-    if (ids.isEmpty) return true;
-    if (ids.contains(widget.sessionId)) return true;
-    final runtime = _runtimeId;
-    return runtime != null && ids.contains(runtime);
   }
 
   static String? _extractDelta(Map<String, dynamic> payload) {

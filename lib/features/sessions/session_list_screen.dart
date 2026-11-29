@@ -1,10 +1,70 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/connection/connection_manager.dart';
+
+/// 置顶会话 ID 列表的 Provider
+final pinnedSessionsProvider =
+    StateNotifierProvider<PinnedSessionsNotifier, Set<String>>((ref) {
+  return PinnedSessionsNotifier();
+});
+
+class PinnedSessionsNotifier extends StateNotifier<Set<String>> {
+  static const _key = 'hermes_go_pinned_sessions';
+
+  PinnedSessionsNotifier() : super({}) {
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_key);
+      if (raw != null) {
+        final list = jsonDecode(raw) as List;
+        state = list.map((e) => e.toString()).toSet();
+      }
+    } catch (_) {
+      // 忽略加载失败
+    }
+  }
+
+  Future<void> _save() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_key, jsonEncode(state.toList()));
+    } catch (_) {
+      // 忽略保存失败
+    }
+  }
+
+  Future<void> pin(String sessionId) async {
+    if (!state.contains(sessionId)) {
+      state = {...state, sessionId};
+      await _save();
+    }
+  }
+
+  Future<void> unpin(String sessionId) async {
+    if (state.contains(sessionId)) {
+      state = state.difference({sessionId});
+      await _save();
+    }
+  }
+
+  Future<void> toggle(String sessionId) async {
+    if (state.contains(sessionId)) {
+      await unpin(sessionId);
+    } else {
+      await pin(sessionId);
+    }
+  }
+}
 
 class SessionListScreen extends ConsumerStatefulWidget {
   const SessionListScreen({super.key});
@@ -18,6 +78,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
   bool _loading = false;
   String? _error;
   bool? _lastConnected;
+  bool _initialLoadDone = false;
 
   @override
   void initState() {
@@ -28,11 +89,19 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
   @override
   Widget build(BuildContext context) {
     final manager = ref.watch(connectionProvider);
+    final pinned = ref.watch(pinnedSessionsProvider);
 
     ref.listen<ConnectionManager>(connectionProvider, (previous, next) {
       final connected = next.isConnected;
       if (_lastConnected == null) {
         _lastConnected = connected;
+        // 冷启动时，连接状态可能在 WebSocket 完全就绪前就变为 true
+        // 添加延迟重试以确保 WS 已准备好
+        if (connected && !_initialLoadDone) {
+          Future.delayed(const Duration(milliseconds: 800), () {
+            if (mounted) _loadSessions();
+          });
+        }
         return;
       }
       if (_lastConnected != connected) {
@@ -75,11 +144,11 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
           ),
         ],
       ),
-      body: _buildBody(connected),
+      body: _buildBody(connected, pinned),
     );
   }
 
-  Widget _buildBody(bool connected) {
+  Widget _buildBody(bool connected, Set<String> pinned) {
     if (!connected) {
       return Center(
         child: Padding(
@@ -101,6 +170,9 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
         ),
       );
     }
+
+    // 按置顶状态排序会话列表
+    final sortedSessions = _sortSessions(_sessions, pinned);
 
     return Column(
       children: [
@@ -129,9 +201,9 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
             onRefresh: _loadSessions,
             child: ListView.builder(
               physics: const AlwaysScrollableScrollPhysics(),
-              itemCount: _sessions.isEmpty ? 1 : _sessions.length,
+              itemCount: sortedSessions.isEmpty ? 1 : sortedSessions.length,
               itemBuilder: (context, index) {
-                if (_sessions.isEmpty) {
+                if (sortedSessions.isEmpty) {
                   return Padding(
                     padding: const EdgeInsets.only(top: 120),
                     child: Column(
@@ -148,24 +220,58 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
                   );
                 }
 
-                final session = _sessions[index];
+                final session = sortedSessions[index];
                 final id = _sessionId(session);
-                return ListTile(
-                  title: Text(_sessionTitle(session)),
-                  subtitle: Text(_sessionTimestamp(session)),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: id.isEmpty
-                      ? null
-                      : () => context.push(
-                            '/chat/${Uri.encodeComponent(id)}',
-                          ),
-                );
+                final isPinned = pinned.contains(id);
+                return _buildSessionTile(session, id, isPinned);
               },
             ),
           ),
         ),
       ],
     );
+  }
+
+  Widget _buildSessionTile(
+      dynamic session, String sessionId, bool isPinned) {
+    return Container(
+      color: isPinned ? Colors.amber.shade50 : null,
+      child: ListTile(
+        leading: IconButton(
+          icon: Icon(
+            isPinned ? Icons.star : Icons.star_border,
+            color: isPinned ? Colors.amber : Colors.grey,
+          ),
+          onPressed: sessionId.isEmpty
+              ? null
+              : () => ref.read(pinnedSessionsProvider.notifier).toggle(sessionId),
+          tooltip: isPinned ? '取消置顶' : '置顶',
+        ),
+        title: Text(_sessionTitle(session)),
+        subtitle: Text(_sessionTimestamp(session)),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: sessionId.isEmpty
+            ? null
+            : () => context.push(
+                  '/chat/${Uri.encodeComponent(sessionId)}',
+                ),
+      ),
+    );
+  }
+
+  List<dynamic> _sortSessions(List<dynamic> sessions, Set<String> pinned) {
+    if (sessions.isEmpty || pinned.isEmpty) return sessions;
+    final pinnedList = <dynamic>[];
+    final othersList = <dynamic>[];
+    for (final session in sessions) {
+      final id = _sessionId(session);
+      if (pinned.contains(id)) {
+        pinnedList.add(session);
+      } else {
+        othersList.add(session);
+      }
+    }
+    return [...pinnedList, ...othersList];
   }
 
   Future<void> _loadSessions() async {
@@ -188,6 +294,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
       setState(() {
         _sessions = sessions;
         _error = null;
+        _initialLoadDone = true;
       });
     } catch (e) {
       if (!mounted) return;
