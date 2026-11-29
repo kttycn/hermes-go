@@ -476,16 +476,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   void _scrollToBottom({bool force = false}) {
     // 用户手动向上滚动后，停止对新增事件的自动滚动（历史加载/点击按钮时强制滚动）。
     if (_userScrolledUp && !force) return;
-    if (_scrollController.hasClients) {
+    // 双重 postFrame：第一帧等 ListView 用新消息重建，第二帧拿到更新后的 maxScrollExtent。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!_scrollController.hasClients) return;
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-        );
+        if (!mounted || !_scrollController.hasClients) return;
+        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
       });
-    }
+    });
   }
 
   Future<void> _resume() async {

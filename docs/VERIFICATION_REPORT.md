@@ -101,4 +101,16 @@
 
 ## 结论
 
-9 项需求中 **8 项完全达成，1 项（置顶服务端同步）因后端协议限制降级为本地置顶并实现 UI 标注**。APK 编译成功、真机全流程验证通过、代码已推送代码仓。
+前 9 项需求中 **8 项完全达成，1 项（置顶服务端同步）因后端协议限制降级为本地置顶**。APK 编译成功、真机全流程验证通过、代码已推送代码仓。
+
+---
+
+## 追加迭代（2026-11-30 03:xx）：3 项修复
+
+| # | 问题 | 修复 | 结果 |
+|---|------|------|------|
+| 1 | 新建会话进入已有会话，且新会话未排在置顶下方第一 | 根因：`session.create` 返回短 `session_id` 与 `stored_session_id` 两种 ID，代码拿短 ID 去匹配列表的 `stored_session_id` 格式导致匹配失败退回第一个会话；且新建的是 lazy 会话不在 live 列表。改用 `stored_session_id` 匹配 + 本地构造新会话行插入列表 + `_justCreatedId` 强制排序到置顶下方第一个 | ✅ 实测进入"新会话 20261130 03:13"空态，返回后排在置顶下第一 |
+| 2 | 会话长按改名、左滑归档隐藏 | 长按弹改名对话框；左滑（Dismissible endToStart）露红色"归档隐藏"按钮 + 确认框，归档后从列表隐藏并显示 SnackBar（可撤销）。改名/归档用本地 SharedPreferences 持久化（后端不支持 session.mutate） | ✅ 改名"询问助RenamedTest"生效并持久；归档后会话消失 + SnackBar |
+| 3 | 进入会话未自动滚到最新 | `_scrollToBottom` 在 setState 后立即调用，maxScrollExtent 未更新。改为双重 postFrameCallback + jumpTo | ✅ 实测进入会话直接显示最新消息，无"滚动到最新"按钮 |
+
+新增截图：09_new_session_chat.png / 10_rename_dialog.png / 11_archive_swipe.png / 12_archived_hidden.png / 13_auto_scroll_bottom.png
