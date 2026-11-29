@@ -93,6 +93,13 @@ class ConnectionManager extends ChangeNotifier {
     return sessions;
   }
 
+  Future<Map<String, dynamic>> createSession({String? title}) async {
+    final result = await rpc.rpc('session.create', params: {
+      if (title != null && title.isNotEmpty) 'title': title,
+    });
+    return _stringKeyMap(result);
+  }
+
   @override
   void dispose() {
     _disposed = true;

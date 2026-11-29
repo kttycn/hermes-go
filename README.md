@@ -4,12 +4,15 @@ Hermes Go 是一个 Flutter 移动客户端，用于连接 [Hermes Dashboard](ht
 
 ## 功能特性
 
-- 连接 Hermes Dashboard 服务
-- 浏览会话列表
-- 查看会话历史消息
-- 发送新消息并实时接收回复
-- 会话置顶功能
-- 自动重连
+- **多连接管理**：预设/新建/编辑/删除连接，启动时自动探测在线状态（在线绿标 / 离线灰标）
+- **连接切换**：选择一个在线连接登录，配置本地持久化
+- **会话管理**：登录后查看全部会话，可新建会话（同步到 Hermes 服务端），可打开已有会话
+- **本地置顶**：☆ 置顶常用会话（置顶排最前，其余按时间倒序）；注：当前 Hermes 后端版本不支持置顶状态写回服务端，故为本地置顶
+- **实时聊天**：加载历史消息，`message.delta` 流式渲染，发送消息 prompt
+- **会话标题**：顶部显示会话名称，过长自动跑马灯循环滚动
+- **滚动控制**：进入自动滚到最新；上滑查看历史时停止自动滚动并显示「滚动到最新」按钮
+- **模型切换**：输入框旁显示当前模型，点按选择并切换（通过 `/model` 命令同步到 Hermes）
+- **自动重连**：WebSocket 断开后指数退避（1s→30s）自动恢复
 
 ## 架构
 
@@ -87,107 +90,70 @@ flutter build apk --release
 
 ## 使用说明
 
-### 1. 配置连接
+### 1. 连接列表（启动页）
 
-首次启动后，点击右上角设置图标进入配置页面：
+打开 App 首先看到连接列表。首次启动会显示两个预设连接（本机局域网 / Tailscale），旧版单连接配置会自动迁移进来。每个连接卡片显示名称、地址、在线状态徽章（绿=在线 / 灰=离线）：
 
-- **Host**: Hermes Dashboard 服务地址，纯 IP 不带协议（如 `192.168.3.184`）
-- **Port**: Dashboard 端口（默认 `9119`）
-- **Username**: 登录用户名（`admin`）
-- **Password**: 登录密码（如 `<你的密码>`）
+- **[登录]**：选择一个在线连接登录；离线连接会弹确认框仍可尝试
+- **[编辑]**：修改已有连接的名称/主机/端口/用户名/密码
+- **[删除]**：删除连接（带确认）
+- **[新建连接]**：填写连接名称、主机地址、端口（默认 9119）、用户名（默认 admin）、密码
 
-### 2. 连接服务
+### 2. 登录
 
-配置完成后点击「Connect」按钮，应用会：
-
-1. 使用用户名密码登录
+点击「登录」后，应用会：
+1. 使用用户名密码登录 Dashboard
 2. 获取 WebSocket ticket
 3. 建立 WebSocket 连接
 
-连接成功后，状态指示器会变绿并显示「已连接」。
+成功后进入会话列表，顶部状态灯变绿显示「已连接」。
 
-### 3. 选择会话
+### 3. 会话列表
 
-在会话列表中点击任意会话进入聊天界面，历史消息会自动加载。
+- 显示全部会话，点击任意会话进入聊天（历史消息自动加载）
+- 左上 ☆ 为**本地置顶**：置顶会话排最前（带浅黄高亮），其余按 `started_at` 倒序（最新在上）
+  - 注：当前 Hermes 后端版本（0.23.x）不支持 `session.mutate`，置顶状态无法写回服务端，故为本地置顶；会话排序（桌面置顶置顶 + 时间倒序）由服务端列表顺序与本地置顶共同决定
+- 右上 ⊕ **新建会话**：调用 `session.create` 在 Hermes 服务端创建，成功后进入该会话
+- 右上 🔗 可返回连接列表切换连接
 
-### 4. 发送消息
+### 4. 聊天
 
-在聊天界面底部输入框中输入消息，点击发送按钮即可。助手的回复会实时流式显示。
-
-### 5. 置顶会话
-
-在会话列表中，点击会话左侧的星标图标可以置顶/取消置顶会话。置顶的会话会：
-
-- 显示填充的黄色星标
-- 排序到列表顶部
-- 带有浅黄色背景高亮
-
-置顶状态保存在本地，重启应用后保持。
+- **标题**：顶栏显示会话名称，过长自动跑马灯循环滚动（从左到右，到右端后从头开始）
+- **历史**：进入后自动加载并滚到最新内容，与 Hermes Desktop 实时同步（`message.delta` / `message.complete` 事件流）
+- **滚动控制**：向上滑动查看历史时停止自动滚动，右下出现「滚动到最新」圆形按钮，点击回到最新
+- **发送消息**：底部输入框输入 prompt，点击发送；助手回复流式显示
+- **模型切换**：输入框上方显示当前模型，点按弹出模型列表，选择后通过 `/model <name>` 命令切换并同步到 Hermes
 
 ## 项目结构
 
 ```
 lib/
-├── main.dart                         # 应用入口和路由配置
+├── main.dart                              # 应用入口和路由
 ├── core/
-│   ├── connection/
-│   │   └── connection_manager.dart   # 连接管理和自动重连
+│   ├── connection/connection_manager.dart # 连接管理和自动重连
 │   ├── models/
-│   │   └── connection_config.dart    # 连接配置模型
-│   └── rpc/
-│       └── gateway_rpc.dart          # WebSocket RPC 客户端
+│   │   ├── connection_config.dart         # 连接配置
+│   │   └── saved_connection.dart          # 多连接模型与持久化仓库
+│   └── rpc/gateway_rpc.dart               # WebSocket RPC 客户端
 └── features/
-    ├── chat/
-    │   └── chat_screen.dart          # 聊天界面
-    ├── sessions/
-    │   └── session_list_screen.dart  # 会话列表界面
-    └── settings/
-        └── connection_config_screen.dart  # 设置界面
+    ├── connections/                       # 连接列表 / 新建编辑
+    ├── chat/chat_screen.dart              # 聊天（标题跑马灯/滚动控制/模型切换）
+    ├── sessions/session_list_screen.dart  # 会话列表（置顶/新建）
+    └── settings/connection_config_screen.dart
 ```
 
 ## 截图
 
-### 应用启动
-
-![应用启动](docs/screenshots/01_app_launch.png)
-
-首次启动时的欢迎界面。
-
-### 设置界面
-
-![设置界面](docs/screenshots/02_settings_screen.png)
-
-配置 Hermes Dashboard 连接参数。
-
-### 连接中
-
-![连接中](docs/screenshots/03_connecting.png)
-
-正在建立 WebSocket 连接。
-
-### 会话列表
-
-![会话列表](docs/screenshots/04_connected_sessions.png)
-
-已连接后显示的会话列表，支持置顶功能。
-
-### 聊天界面
-
-![聊天界面](docs/screenshots/05_chat_screen.png)
-
-与助手的对话界面，历史消息自动加载，支持流式显示回复。
-
-### 发送消息与流式回复
-
-![发送消息](docs/screenshots/07_after_send.png)
-
-输入 prompt 发送后，USER 气泡即时显示，ASSISTANT 以流式方式逐字回复并自动滚动到底部。
-
-### 置顶会话
-
-![置顶会话](docs/screenshots/08_pinned.png)
-
-点击 ☆ 置顶常用会话：会话移到列表顶部、显示实心黄星 ★ 并带浅黄高亮，状态本地持久化。
+| 画面 | 说明 |
+|------|------|
+| ![连接列表](docs/screenshots/01_connections.png) | 启动页：多连接卡片，在线/离线状态徽章，登录/编辑/删除/新建 |
+| ![会话列表](docs/screenshots/02_sessions.png) | 登录后全部会话，☆ 本地置顶、⊕ 新建会话、已连接状态灯 |
+| ![聊天界面](docs/screenshots/03_chat_screen.png) | 会话标题、历史消息气泡、输入框与当前模型 |
+| ![滚动控制](docs/screenshots/04_scroll_control.png) | 上滑查看历史时停止自动滚动，出现「滚动到最新」按钮 |
+| ![模型选择](docs/screenshots/05_model_picker.png) | 点击模型按钮弹出模型选择列表 |
+| ![模型切换](docs/screenshots/06_model_switched.png) | 切换后模型按钮更新 + Toast 提示，同步到 Hermes |
+| ![滚动到最新](docs/screenshots/07_scrolled_bottom.png) | 点击按钮后回到会话最新内容 |
+| ![新建连接](docs/screenshots/08_new_connection.png) | 新建连接表单（名称/主机/端口/用户名/密码） |
 
 ## 依赖
 

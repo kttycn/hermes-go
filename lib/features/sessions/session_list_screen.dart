@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/connection/connection_manager.dart';
@@ -76,6 +77,7 @@ class SessionListScreen extends ConsumerStatefulWidget {
 class _SessionListScreenState extends ConsumerState<SessionListScreen> {
   List<dynamic> _sessions = <dynamic>[];
   bool _loading = false;
+  bool _creating = false;
   String? _error;
   bool? _lastConnected;
   bool _initialLoadDone = false;
@@ -127,7 +129,22 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Hermes Go'),
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          onPressed: () => context.go('/'),
+        ),
         actions: [
+          IconButton(
+            icon: _creating
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.add_comment_outlined),
+            tooltip: '新建会话',
+            onPressed: connected && !_creating ? _createSession : null,
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: Row(
@@ -139,8 +156,9 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.settings),
-            onPressed: () => context.push('/settings'),
+            icon: const Icon(Icons.link),
+            tooltip: '切换连接',
+            onPressed: () => context.go('/'),
           ),
         ],
       ),
@@ -245,7 +263,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
           onPressed: sessionId.isEmpty
               ? null
               : () => ref.read(pinnedSessionsProvider.notifier).toggle(sessionId),
-          tooltip: isPinned ? '取消置顶' : '置顶',
+          tooltip: isPinned ? '取消本地置顶' : '本地置顶',
         ),
         title: Text(_sessionTitle(session)),
         subtitle: Text(_sessionTimestamp(session)),
@@ -254,13 +272,14 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
             ? null
             : () => context.push(
                   '/chat/${Uri.encodeComponent(sessionId)}',
+                  extra: {'title': _sessionTitle(session)},
                 ),
       ),
     );
   }
 
   List<dynamic> _sortSessions(List<dynamic> sessions, Set<String> pinned) {
-    if (sessions.isEmpty || pinned.isEmpty) return sessions;
+    // 置顶会话优先（本地 SharedPreferences），其余按 started_at 降序（最新优先）。
     final pinnedList = <dynamic>[];
     final othersList = <dynamic>[];
     for (final session in sessions) {
@@ -271,7 +290,58 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
         othersList.add(session);
       }
     }
+    othersList.sort((a, b) {
+      final ta = DateTime.tryParse(_startedAt(a))?.toUtc() ?? DateTime(0);
+      final tb = DateTime.tryParse(_startedAt(b))?.toUtc() ?? DateTime(0);
+      return tb.compareTo(ta); // DESC
+    });
     return [...pinnedList, ...othersList];
+  }
+
+  static String _startedAt(dynamic session) {
+    final map = _asMap(session);
+    final raw = map['started_at'] ?? map['startedAt'] ?? map['created_at'] ?? map['createdAt'];
+    return raw == null ? '' : raw.toString();
+  }
+
+  /// 新建会话：调用 session.create，成功后将新会话加到列表顶部并进入聊天。
+  Future<void> _createSession() async {
+    final manager = ref.read(connectionProvider);
+    if (!manager.isConnected) return;
+
+    final now = DateTime.now();
+    final title = '新会话 ${DateFormat('yyyyMMdd HH:mm').format(now)}';
+
+    if (mounted) setState(() => _creating = true);
+    try {
+      final result = await manager.createSession(title: title);
+      if (!mounted) return;
+      final shortId = (result['session_id'] ?? result['id'] ?? '').toString();
+      // 重新拉取列表，按返回的 short session_id 找到对应的长 id 行，再跳转聊天。
+      await _loadSessions();
+      if (!mounted) return;
+      final row = _sessions.firstWhere(
+        (session) => _sessionId(session) == shortId,
+        orElse: () => _sessions.firstOrNull,
+      );
+      if (row == null) {
+        setState(() => _error = '新建会话后未在列表中找到该会话');
+        return;
+      }
+      final sessionId = _sessionId(row);
+      final sessionTitle = _sessionTitle(row);
+      if (mounted) {
+        context.push(
+          '/chat/${Uri.encodeComponent(sessionId)}',
+          extra: {'title': sessionTitle},
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '新建会话失败: $e');
+    } finally {
+      if (mounted) setState(() => _creating = false);
+    }
   }
 
   Future<void> _loadSessions() async {

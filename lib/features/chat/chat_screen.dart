@@ -14,13 +14,15 @@ class ChatMessage {
 
 class ChatScreen extends ConsumerStatefulWidget {
   final String sessionId;
-  const ChatScreen({super.key, required this.sessionId});
+  final Object? extra;
+  const ChatScreen({super.key, required this.sessionId, this.extra});
 
   @override
   ConsumerState<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ChatScreenState extends ConsumerState<ChatScreen> {
+class _ChatScreenState extends ConsumerState<ChatScreen>
+    with SingleTickerProviderStateMixin {
   static const _streamMethods = <String>{
     'message.delta',
     'message.complete',
@@ -31,6 +33,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   final _inputController = TextEditingController();
   final List<ChatMessage> _messages = <ChatMessage>[];
   final _scrollController = ScrollController();
+  late final AnimationController _marqueeController;
 
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
   String? _error;
@@ -42,41 +45,152 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   /// session.list 返回长 ID (如 local-acd7da52...)，但 resume 返回短 ID (如 60ece405)
   String? _submitSessionId;
 
+  /// 会话标题：来自路由 extra、resume info.title 或 session 列表
+  String _sessionTitle = '';
+
+  /// 是否已由用户手动向上滚动（远离底部），为 true 时停止自动滚动
+  bool _userScrolledUp = false;
+
+  /// 当前模型名（来自 resume info.model）
+  String _currentModel = 'group/probe2';
+
   @override
   void initState() {
     super.initState();
+    _marqueeController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 12),
+    )..repeat(reverse: true, period: const Duration(seconds: 16));
     _listenEvents();
+    _scrollController.addListener(_onScroll);
     Future.microtask(_resume);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_sessionTitle.isNotEmpty) return;
+    // go_router 的 extra 可能不写入 ModalRoute.arguments，优先读显式传入的 widget.extra。
+    final extra = widget.extra ?? ModalRoute.of(context)?.settings.arguments;
+    if (extra is Map && extra['title'] != null) {
+      _sessionTitle = extra['title'].toString();
+    }
+  }
+
+  @override
+  void dispose() {
+    _marqueeController.dispose();
+    _eventSubscription?.cancel();
+    _inputController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final max = _scrollController.position.maxScrollExtent;
+    final pixels = _scrollController.position.pixels;
+    final atBottom = max <= 0 || max - pixels <= 100;
+    if (atBottom) {
+      _userScrolledUp = false;
+    } else if (max - pixels > 100) {
+      _userScrolledUp = true;
+    }
+    setState(() {});
+  }
+
+  /// 标题马队：文本过长时在 ClipRect 中左右往复平移；否则静态居中显示。
+  Widget _buildTitle() {
+    final title = _sessionTitle.isNotEmpty
+        ? _sessionTitle
+        : 'Chat · ${_shortId(widget.sessionId)}';
+    final textPainter = TextPainter(
+      text: TextSpan(text: title, style: const TextStyle(fontSize: 18)),
+      maxLines: 1,
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final fits = textPainter.width <= MediaQuery.of(context).size.width - 120;
+
+    if (fits) {
+      return Text(title,
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          overflow: TextOverflow.ellipsis);
+    }
+
+    return ClipRect(
+      child: SizedBox(
+        width: MediaQuery.of(context).size.width - 120,
+        child: AnimatedBuilder(
+          animation: _marqueeController,
+          builder: (context, child) {
+            return Transform.translate(
+              offset: Offset(-textPainter.width * _marqueeController.value, 0),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(title,
+                      style: const TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.w600)),
+                  const SizedBox(width: 24),
+                  Text(title,
+                      style: const TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.w600)),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Chat · ${_shortId(widget.sessionId)}'),
+        title: _buildTitle(),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
+            tooltip: '重新加载历史',
             onPressed: _resume,
           ),
         ],
       ),
-      body: Column(
+      body: Stack(
         children: [
-          if (_error != null) _buildErrorBanner(),
-          Expanded(child: _buildMessages()),
-          _buildInput(),
+          Column(
+            children: [
+              if (_error != null) _buildErrorBanner(),
+              Expanded(child: _buildMessages()),
+              _buildInput(),
+            ],
+          ),
+          if (_userScrolledUp)
+            Positioned(
+              right: 16,
+              bottom: 80,
+              child: FloatingActionButton.small(
+                heroTag: 'scrollToBottom',
+                onPressed: _scrollToBottomAndReset,
+                tooltip: '滚动到最新',
+                child: const Icon(Icons.arrow_downward),
+              ),
+            ),
         ],
       ),
     );
   }
 
-  @override
-  void dispose() {
-    _eventSubscription?.cancel();
-    _inputController.dispose();
-    _scrollController.dispose();
-    super.dispose();
+  void _scrollToBottomAndReset() {
+    if (_scrollController.hasClients) {
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+    }
+    if (mounted) setState(() => _userScrolledUp = false);
   }
 
   Widget _buildErrorBanner() {
@@ -158,35 +272,128 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
+  /// 当前可用模型列表（来自 config.yaml providers.magpie.models）。
+  /// 本后端版本无 session.mutate，切换模型通过 Hermes 斜杠命令 `/model <name>` 实现。
+  static const List<String> _availableModels = <String>[
+    'group/probe2',
+    'deepseek/deepseek-flash',
+    'deepseek/deepseek-v4-pro',
+    'opencode-zen/big-pickle',
+    'opencode-zen/glm-5.3',
+    'opencode-zen/gpt-5.2',
+    'opencode-zen/gemini-3.8-flash',
+  ];
+
   Widget _buildInput() {
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-        child: Row(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: TextField(
-                controller: _inputController,
-                enabled: !_sending,
-                decoration: const InputDecoration(
-                  hintText: '输入消息…',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+            _buildModelChip(),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _inputController,
+                    enabled: !_sending,
+                    decoration: const InputDecoration(
+                      hintText: '输入消息…',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _send(),
+                  ),
                 ),
-                textInputAction: TextInputAction.send,
-                onSubmitted: (_) => _send(),
-              ),
-            ),
-            const SizedBox(width: 8),
-            IconButton(
-              icon: const Icon(Icons.send),
-              tooltip: '发送',
-              onPressed: _sending ? null : _send,
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: const Icon(Icons.send),
+                  tooltip: '发送',
+                  onPressed: _sending ? null : _send,
+                ),
+              ],
             ),
           ],
         ),
       ),
     );
+  }
+
+  Widget _buildModelChip() {
+    return ActionChip(
+      avatar: const Icon(Icons.memory, size: 16),
+      label: Text(
+        _currentModel,
+        style: const TextStyle(fontSize: 12),
+      ),
+      visualDensity: VisualDensity.compact,
+      tooltip: '切换模型',
+      onPressed: _showModelPicker,
+    );
+  }
+
+  Future<void> _showModelPicker() async {
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) {
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('选择模型',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
+              ),
+              for (final model in _availableModels)
+                ListTile(
+                  dense: true,
+                  leading: Icon(
+                    model == _currentModel
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    size: 20,
+                  ),
+                  title: Text(model),
+                  onTap: () => Navigator.of(context).pop(model),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+    if (selected == null || !mounted) return;
+    if (selected == _currentModel) return;
+    await _switchModel(selected);
+  }
+
+  /// 通过 Hermes 斜杠命令切换模型（本后端版本无 session.mutate 能力）。
+  Future<void> _switchModel(String model) async {
+    final manager = ref.read(connectionProvider);
+    if (!manager.isConnected) {
+      _showToast('尚未连接，无法切换模型');
+      return;
+    }
+    final sessionId = _submitSessionId ?? widget.sessionId;
+    try {
+      await manager.submitPrompt(sessionId, '/model $model');
+      if (!mounted) return;
+      setState(() => _currentModel = model);
+      _showToast('已切换到 $model');
+    } catch (e) {
+      _showToast('切换模型失败: $e');
+    }
+  }
+
+  void _showToast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _listenEvents() {
@@ -266,9 +473,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
-  void _scrollToBottom() {
+  void _scrollToBottom({bool force = false}) {
+    // 用户手动向上滚动后，停止对新增事件的自动滚动（历史加载/点击按钮时强制滚动）。
+    if (_userScrolledUp && !force) return;
     if (_scrollController.hasClients) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_scrollController.hasClients) return;
         _scrollController.animateTo(
           _scrollController.position.maxScrollExtent,
           duration: const Duration(milliseconds: 200),
@@ -289,19 +499,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       if (shortSessionId != null && shortSessionId.isNotEmpty) {
         _submitSessionId = shortSessionId;
       }
+      // 从 resume info 中补充标题和当前模型（若路由 extra 未提供标题）。
+      final info = _asMap(result['info']);
+      final infoTitle = (info['title'] ?? result['title'])?.toString();
+      final infoModel = (info['model'] ?? result['model'])?.toString();
       final rawMessages =
           result['messages'] ?? result['history'] ?? result['result'];
       final messages = _parseMessages(rawMessages);
       if (!mounted) return;
       setState(() {
+        if (_sessionTitle.isEmpty && infoTitle != null && infoTitle.isNotEmpty) {
+          _sessionTitle = infoTitle;
+        }
+        if (infoModel != null && infoModel.isNotEmpty) {
+          _currentModel = infoModel;
+        }
         _messages
           ..clear()
           ..addAll(messages);
         _streamingIndex = null;
         _error = null;
+        _userScrolledUp = false;
       });
-      // 加载完历史消息后滚动到底部
-      _scrollToBottom();
+      // 加载完历史消息后滚动到底部（强制，忽略用户滚动状态）
+      _scrollToBottom(force: true);
     } catch (e) {
       _setError('加载会话失败: $e');
     } finally {

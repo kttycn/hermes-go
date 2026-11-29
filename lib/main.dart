@@ -3,8 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'features/chat/chat_screen.dart';
+import 'features/connections/connection_edit_screen.dart';
+import 'features/connections/connection_list_screen.dart';
 import 'features/sessions/session_list_screen.dart';
-import 'features/settings/connection_config_screen.dart';
 
 void main() {
   runApp(const ProviderScope(child: HermesGoApp()));
@@ -16,8 +17,23 @@ class HermesGoApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final router = GoRouter(
-      initialLocation: '/sessions',
+      initialLocation: '/',
       routes: [
+        GoRoute(
+          path: '/',
+          builder: (context, state) => const ConnectionListScreen(),
+        ),
+        GoRoute(
+          path: '/connections/new',
+          builder: (context, state) => const ConnectionEditScreen(),
+        ),
+        GoRoute(
+          path: '/connections/:id',
+          builder: (context, state) {
+            final id = state.pathParameters['id']!;
+            return ConnectionEditScreen(connectionId: id);
+          },
+        ),
         GoRoute(
           path: '/sessions',
           builder: (context, state) => const SessionListScreen(),
@@ -26,12 +42,8 @@ class HermesGoApp extends ConsumerWidget {
           path: '/chat/:sessionId',
           builder: (context, state) {
             final id = state.pathParameters['sessionId']!;
-            return ChatScreen(sessionId: id);
+            return ChatScreen(sessionId: id, extra: state.extra);
           },
-        ),
-        GoRoute(
-          path: '/settings',
-          builder: (context, state) => const ConnectionConfigScreen(),
         ),
       ],
     );
