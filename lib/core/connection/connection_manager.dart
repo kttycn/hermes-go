@@ -93,6 +93,124 @@ class ConnectionManager extends ChangeNotifier {
     return sessions;
   }
 
+  String? _cookieHeader;
+
+  /// 通过 Dashboard REST 读取服务端会话元数据（置顶/隐藏/标题/最近活跃）。
+  /// 运行中的网关 WS `session.list` 不返回 pinned，而 Desktop 侧边栏正是以
+  /// `GET /api/sessions` 的 `pinned` + `last_active` 排序，故与之对齐。
+  Future<List<Map<String, dynamic>>> fetchSessionMeta() async {
+    final config = _config;
+    if (config == null || _cookieHeader == null) return const [];
+    final resp = await _dio.get(
+      '${config.baseUrl}/api/sessions',
+      queryParameters: {'limit': 100},
+      options: Options(headers: {'Cookie': _cookieHeader}),
+    );
+    if (resp.statusCode != 200) {
+      throw StateError('读取会话元数据失败 (${resp.statusCode})');
+    }
+    final data = _stringKeyMap(resp.data);
+    final rows = _asList(data['sessions'] ?? data);
+    return rows.map((r) => _stringKeyMap(r)).toList();
+  }
+
+  /// 通过 Dashboard REST 写会话元数据（改名/归档/隐藏/置顶），与 Desktop 同源持久化。
+  Future<Map<String, dynamic>> patchSession(
+    String sessionId, {
+    String? title,
+    bool? archived,
+    bool? hidden,
+    bool? pinned,
+  }) async {
+    final config = _config;
+    if (config == null || _cookieHeader == null) {
+      throw StateError('未连接');
+    }
+    final body = <String, dynamic>{
+      if (title != null) 'title': title,
+      if (archived != null) 'archived': archived,
+      if (hidden != null) 'hidden': hidden,
+      if (pinned != null) 'pinned': pinned,
+    };
+    final resp = await _dio.patch(
+      '${config.baseUrl}/api/sessions/$sessionId',
+      data: body,
+      options: Options(
+        headers: {'Cookie': _cookieHeader},
+        contentType: 'application/json',
+      ),
+    );
+    if (resp.statusCode != 200) {
+      throw StateError('更新会话失败 (${resp.statusCode})');
+    }
+    return _stringKeyMap(resp.data);
+  }
+
+  /// 通过 API Server (8642) 写会话置顶，Bearer apiKey 鉴权。
+  Future<Map<String, dynamic>> patchSessionHTTP(
+    String sessionId, {
+    bool? pinned,
+    String? title,
+    bool? archived,
+    bool? hidden,
+  }) async {
+    final config = _config;
+    if (config == null) {
+      throw StateError('未连接');
+    }
+    final apiKey = config.apiKey ?? '';
+    if (apiKey.isEmpty) {
+      throw StateError('未配置 API Server 密钥');
+    }
+    final body = <String, dynamic>{
+      if (title != null) 'title': title,
+      if (archived != null) 'archived': archived,
+      if (hidden != null) 'hidden': hidden,
+      if (pinned != null) 'pinned': pinned,
+    };
+    final resp = await _dio.patch(
+      'http://${config.host}:8642/api/sessions/$sessionId',
+      data: body,
+      options: Options(
+        headers: {'Authorization': 'Bearer $apiKey'},
+        contentType: 'application/json',
+      ),
+    );
+    if (resp.statusCode != 200) {
+      throw StateError('API Server 更新失败 (${resp.statusCode})');
+    }
+    return _stringKeyMap(resp.data);
+  }
+
+  /// 设置会话置顶状态并同步到服务端（Desktop 同源 state.db）。
+  ///
+  /// 优先走 API Server（8642，Bearer apiKey）——Dashboard 网关（9119）的
+  /// PATCH /api/sessions 在 0.23.x 上返回 500，只作为回退。
+  Future<void> setSessionPinned(String sessionId, bool pinned) async {
+    final config = _config;
+    if (config == null || _cookieHeader == null) {
+      throw StateError('未连接');
+    }
+    final apiKey = config.apiKey ?? '';
+    if (apiKey.isNotEmpty) {
+      try {
+        await patchSessionHTTP(sessionId, pinned: pinned);
+        return;
+      } catch (_) {
+        // 密钥无效或 8642 不可达，回退到网关
+      }
+    }
+    try {
+      await patchSession(sessionId, pinned: pinned);
+      return;
+    } catch (_) {
+      // 两条通道都失败
+    }
+    throw StateError(apiKey.isEmpty
+        ? '置顶同步失败：当前网关不支持写入。请在「编辑连接」里填写 API Server 密钥（主机 .env 中的 API_SERVER_KEY）'
+        : '置顶同步失败：网关与 API Server 均拒绝写入，请检查 API Server 密钥是否正确');
+  }
+
   Future<Map<String, dynamic>> createSession({String? title}) async {
     final result = await rpc.rpc('session.create', params: {
       if (title != null && title.isNotEmpty) 'title': title,
@@ -143,6 +261,7 @@ class ConnectionManager extends ChangeNotifier {
 
       final cookies = loginResp.headers['set-cookie'];
       final cookieHeader = cookies == null ? '' : cookies.join('; ');
+      _cookieHeader = cookieHeader;
 
       final ticketResp = await _dio.post(
         '${config.baseUrl}/api/auth/ws-ticket',

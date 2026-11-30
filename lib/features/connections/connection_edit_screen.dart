@@ -23,6 +23,7 @@ class _ConnectionEditScreenState extends ConsumerState<ConnectionEditScreen> {
   final _portController = TextEditingController(text: '9119');
   final _usernameController = TextEditingController(text: 'admin');
   final _passwordController = TextEditingController();
+  final _apiKeyController = TextEditingController();
 
   bool _saving = false;
   bool get _isNew => widget.connectionId == null;
@@ -48,6 +49,7 @@ class _ConnectionEditScreenState extends ConsumerState<ConnectionEditScreen> {
     _portController.text = connection.port.toString();
     _usernameController.text = connection.username;
     _passwordController.text = connection.password;
+    _apiKeyController.text = connection.apiKey;
   }
 
   @override
@@ -57,6 +59,7 @@ class _ConnectionEditScreenState extends ConsumerState<ConnectionEditScreen> {
     _portController.dispose();
     _usernameController.dispose();
     _passwordController.dispose();
+    _apiKeyController.dispose();
     super.dispose();
   }
 
@@ -145,6 +148,16 @@ class _ConnectionEditScreenState extends ConsumerState<ConnectionEditScreen> {
                     return null;
                   },
                 ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: _apiKeyController,
+                  decoration: const InputDecoration(
+                    labelText: 'API Server 密钥（置顶同步需要）',
+                    hintText: '主机 .env 中的 API_SERVER_KEY',
+                    helperText: '会话置顶/取消置顶通过 8642 端口写入，需填写此密钥才能同步到 Desktop',
+                  ),
+                  obscureText: true,
+                ),
                 const SizedBox(height: 24),
                 FilledButton(
                   onPressed: _saving ? null : _save,
@@ -198,6 +211,7 @@ class _ConnectionEditScreenState extends ConsumerState<ConnectionEditScreen> {
       port: int.tryParse(_portController.text.trim()) ?? 9119,
       username: _usernameController.text.trim(),
       password: password,
+      apiKey: _apiKeyController.text.trim(),
       isOnline: _existingConnection?.isOnline ?? false,
     );
 

@@ -7,12 +7,14 @@ class ConnectionConfig {
   final int port;
   final String username;
   final String password;
+  final String? apiKey;
 
   const ConnectionConfig({
     required this.host,
     this.port = 9119,
     required this.username,
     required this.password,
+    this.apiKey,
   });
 
   String get baseUrl => 'http://$host:$port';
@@ -24,6 +26,7 @@ class ConnectionConfig {
         'port': port,
         'username': username,
         'password': password,
+        'apiKey': apiKey,
       };
 
   factory ConnectionConfig.fromJson(Map<String, dynamic> json) => ConnectionConfig(
@@ -31,6 +34,7 @@ class ConnectionConfig {
         port: json['port'] as int? ?? 9119,
         username: json['username'] as String,
         password: json['password'] as String,
+        apiKey: json['apiKey'] as String?,
       );
 
   bool get isValid => host.isNotEmpty && username.isNotEmpty && password.isNotEmpty;

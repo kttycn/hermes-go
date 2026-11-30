@@ -114,3 +114,55 @@
 | 3 | 进入会话未自动滚到最新 | `_scrollToBottom` 在 setState 后立即调用，maxScrollExtent 未更新。改为双重 postFrameCallback + jumpTo | ✅ 实测进入会话直接显示最新消息，无"滚动到最新"按钮 |
 
 新增截图：09_new_session_chat.png / 10_rename_dialog.png / 11_archive_swipe.png / 12_archived_hidden.png / 13_auto_scroll_bottom.png
+
+---
+
+## 追加迭代（2026-12-01）：置顶服务端同步 + 实时时延 + 顶栏精简
+
+### 关键突破：置顶不再只是本地状态，已真正写回 Hermes Desktop
+
+此前报告把「置顶服务端同步」列为后端协议限制。**该结论已作废**：重新排查后找到了可用写入通道。
+
+| 通道 | 结果 |
+|------|------|
+| Dashboard 网关 `PATCH /api/sessions/{id}`（9119，cookie） | ❌ 500（0.23.x 网关 bug，带 `expected_revision`/`expected_generation` 完整 fence 仍 500，且连接被重置） |
+| WS `session.mutate` / `session.pinned` / `session.sidebar` 等 | ❌ -32601 unknown method（canonical 方法只在网关本地控制 socket 上，手机够不到） |
+| **API Server `PATCH /api/sessions/{id}`（8642，Bearer `API_SERVER_KEY`）** | ✅ **200，双向可用** |
+
+8642 与 Desktop 读写同一个 `state.db`，因此写入后 9119 的 `GET /api/sessions` 立刻反映新状态 —— 即与 Desktop 同步。
+
+**实测记录（真机点击 → 服务端复查）：**
+
+| 操作 | 服务端 pinned 总数 | 结果 |
+|------|-------------------|------|
+| 初始 | 5 | — |
+| 点「项目进展如何」空心星 → 置顶 | **6**（新增该会话） | ✅ 无报错 |
+| 点该会话实心星 → 取消置顶 | **5**（移除该会话） | ✅ 无报错 |
+| 新构建上重跑一遍 置顶 / 取消置顶 | 6 → 5 | ✅ 双向复现 |
+
+### 三项需求达成情况
+
+| # | 需求 | 实现 | 验证 |
+|---|------|------|------|
+| 1 | 连接列表显示在线/离线，在线显示实时时延 | `_probeConnection` 用 `Stopwatch` 测 `GET /health` 往返；`_OnlineBadge` 在线显示 `NNms`、离线显示「离线」；新增 **10 秒周期探测** 保证是实时值 | ✅ 截图 17：绿点 + 14ms；同一会话前后两次探测 226ms → 14ms，证明周期刷新生效 |
+| 2 | 会话列表去掉「已连接」三字，改为状态图标 + 实时时延 | AppBar 只保留 `Icon(Icons.circle)` + `${_latencyMs}ms`；10 秒定时测量 | ✅ 截图 16：绿点 + 36ms，无「已连接」文字 |
+| 3 | 置顶/取消置顶均可用且同步 Desktop | `setSessionPinned` 优先走 8642（Bearer apiKey），9119 仅作回退；失败给出可执行提示 | ✅ 双向实测通过，服务端 pinned 数 5↔6 |
+| 4 | 去掉右上角断开/切换连接按钮，新建会话按钮移到此处 | AppBar actions 仅 `[新建会话 IconButton, 状态指示]` | ✅ 截图 16：右上角只有 ⊕ 与绿点+时延 |
+
+### 本轮修复的 Bug
+
+1. **进入会话列表时延一直显示「…」**：`ref.listen` 只在连接状态**变化**时回调，已连接状态下进入本页不会触发 → `initState` 里延迟 300ms 检查 `isConnected` 并主动 `_startLatencyTimer()`。
+2. **连接列表时延不是实时值**：只在进入页面/手动刷新时探测一次 → 增加 `Timer.periodic(10s)`，并在 `dispose` 取消。
+3. **置顶写入全部报错**：原实现 `apiKey` 为空时只走 9119 PATCH（必 500）→ 改为 8642 优先，并把密钥字段文案改为「API Server 密钥（置顶同步需要）」+ 说明取值来源。
+
+### 配置要求（一次性）
+
+会话置顶同步需要在「编辑连接」里填写 **API Server 密钥**，取值为主机 `C:\Users\admin\AppData\Local\hermes\.env` 中的 `API_SERVER_KEY`。本次已在测试设备的 LAN 连接中填好并验证。未填写时点击星标会给出明确提示，而不是静默失败。
+
+新增截图：15_pin_toggle.png / 16_session_latency.png / 17_connection_latency.png
+
+### 本轮验收
+
+- `flutter analyze`：**No issues found**
+- `flutter build apk --debug`：**成功**（38.0s）
+- 真机（LDPlayer）全流程：连接列表时延 → 登录 → 会话列表时延 → 置顶 → 取消置顶，全部通过

@@ -13,7 +13,10 @@ class SavedConnection {
   final int port;
   final String username;
   final String password;
+  final String apiKey;
   final bool isOnline;
+  /// 在线时延（毫秒），null 表示未知
+  final int? latencyMs;
 
   const SavedConnection({
     required this.id,
@@ -22,7 +25,9 @@ class SavedConnection {
     this.port = 9119,
     required this.username,
     this.password = '',
+    this.apiKey = '',
     this.isOnline = false,
+    this.latencyMs,
   });
 
   /// 转换为 ConnectionConfig 用于实际连接
@@ -31,6 +36,7 @@ class SavedConnection {
         port: port,
         username: username,
         password: password,
+        apiKey: apiKey.isEmpty ? null : apiKey,
       );
 
   String get hostPort => '$host:$port';
@@ -42,7 +48,9 @@ class SavedConnection {
         'port': port,
         'username': username,
         'password': password,
+        'apiKey': apiKey,
         'isOnline': isOnline,
+        'latencyMs': latencyMs,
       };
 
   factory SavedConnection.fromJson(Map<String, dynamic> json) => SavedConnection(
@@ -52,7 +60,9 @@ class SavedConnection {
         port: json['port'] as int? ?? 9119,
         username: json['username'] as String? ?? '',
         password: json['password'] as String? ?? '',
+        apiKey: json['apiKey'] as String? ?? '',
         isOnline: json['isOnline'] as bool? ?? false,
+        latencyMs: json['latencyMs'] as int?,
       );
 
   /// 创建副本，允许更新部分字段
@@ -63,7 +73,9 @@ class SavedConnection {
     int? port,
     String? username,
     String? password,
+    String? apiKey,
     bool? isOnline,
+    int? latencyMs,
   }) =>
       SavedConnection(
         id: id ?? this.id,
@@ -72,7 +84,9 @@ class SavedConnection {
         port: port ?? this.port,
         username: username ?? this.username,
         password: password ?? this.password,
+        apiKey: apiKey ?? this.apiKey,
         isOnline: isOnline ?? this.isOnline,
+        latencyMs: latencyMs ?? this.latencyMs,
       );
 
   bool get isValid =>
@@ -138,10 +152,11 @@ class ConnectionRepository {
   }
 
   static Future<void> updateOnlineStatus(
-      String id, bool isOnline, List<SavedConnection> currentList) async {
+      String id, bool isOnline, int? latencyMs, List<SavedConnection> currentList) async {
     final index = currentList.indexWhere((c) => c.id == id);
     if (index >= 0) {
-      currentList[index] = currentList[index].copyWith(isOnline: isOnline);
+      currentList[index] = currentList[index]
+          .copyWith(isOnline: isOnline, latencyMs: latencyMs);
       await saveAll(currentList);
     }
   }

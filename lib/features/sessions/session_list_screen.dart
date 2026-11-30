@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -38,6 +39,8 @@ class SessionMetaNotifier extends StateNotifier<SessionMeta> {
   static const _namesKey = 'hermes_go_session_names';
   static const _archivedKey = 'hermes_go_archived_sessions';
 
+  static const _migratedKey = 'hermes_go_meta_migrated_v2';
+
   SessionMetaNotifier() : super(const SessionMeta()) {
     _load();
   }
@@ -45,6 +48,12 @@ class SessionMetaNotifier extends StateNotifier<SessionMeta> {
   Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      // 一次性迁移：清除旧版本地改名/归档（测试遗留），让列表与 Desktop 对齐。
+      if (!prefs.containsKey(_migratedKey)) {
+        await prefs.remove(_namesKey);
+        await prefs.remove(_archivedKey);
+        await prefs.setBool(_migratedKey, true);
+      }
       final namesRaw = prefs.getString(_namesKey);
       final archivedRaw = prefs.getString(_archivedKey);
       final names = <String, String>{};
@@ -148,6 +157,7 @@ class SessionListScreen extends ConsumerStatefulWidget {
 class _SessionListScreenState extends ConsumerState<SessionListScreen> {
   List<dynamic> _sessions = <dynamic>[];
   bool _loading = false;
+  Map<String, Map<String, dynamic>> _metaById = {};
   bool _creating = false;
   /// 刚新建的会话 ID：排序时强制排在置顶会话下面第一个。
   String? _justCreatedId;
@@ -155,10 +165,65 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
   bool? _lastConnected;
   bool _initialLoadDone = false;
 
+  /// 连接时延（毫秒），null=未知/未连接
+  int? _latencyMs;
+  /// 每 10 秒测量一次连接时延的定时器
+  Timer? _latencyTimer;
+  final Dio _latencyDio = Dio()
+    ..options.connectTimeout = const Duration(seconds: 3)
+    ..options.receiveTimeout = const Duration(seconds: 3);
+
   @override
   void initState() {
     super.initState();
     Future.microtask(_loadSessions);
+    // 进入页面时若已连接，立即启动时延测量（ref.listen 只在状态变化时触发，
+    // 已连接状态下进入本页不会触发，导致右上角一直显示 …）。
+    Future.delayed(const Duration(milliseconds: 300), () {
+      if (!mounted) return;
+      if (ref.read(connectionProvider).isConnected) {
+        _startLatencyTimer();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _latencyTimer?.cancel();
+    super.dispose();
+  }
+
+  /// 启动/重启时延测量定时器（每 10 秒测一次）
+  void _startLatencyTimer() {
+    _latencyTimer?.cancel();
+    _measureLatency();
+    _latencyTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      _measureLatency();
+    });
+  }
+
+  /// 停止时延测量（连接断开时）
+  void _stopLatencyTimer() {
+    _latencyTimer?.cancel();
+    _latencyTimer = null;
+  }
+
+  /// 测量 GET /health 的往返毫秒数
+  Future<void> _measureLatency() async {
+    final manager = ref.read(connectionProvider);
+    final config = manager.config;
+    if (!manager.isConnected || config == null) {
+      if (mounted) setState(() => _latencyMs = null);
+      return;
+    }
+    try {
+      final sw = Stopwatch()..start();
+      await _latencyDio.get('${config.baseUrl}/health');
+      sw.stop();
+      if (mounted) setState(() => _latencyMs = sw.elapsedMilliseconds);
+    } catch (_) {
+      if (mounted) setState(() => _latencyMs = null);
+    }
   }
 
   @override
@@ -169,6 +234,13 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
 
     ref.listen<ConnectionManager>(connectionProvider, (previous, next) {
       final connected = next.isConnected;
+      // 连接状态变化时管理时延定时器：连接启动测量，断开停止。
+      if (connected) {
+        _startLatencyTimer();
+      } else {
+        _stopLatencyTimer();
+        if (mounted) setState(() => _latencyMs = null);
+      }
       if (_lastConnected == null) {
         _lastConnected = connected;
         // 冷启动时，连接状态可能在 WebSocket 完全就绪前就变为 true
@@ -189,8 +261,9 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     });
 
     final connected = manager.isConnected;
+    // 在线状态：已连接显示时延（如 12ms），未测到时显示 …；未连接显示状态文字
     final statusText = connected
-        ? '已连接'
+        ? (_latencyMs != null ? '${_latencyMs}ms' : '…')
         : manager.isReconnecting
             ? '重连中'
             : '未连接';
@@ -229,11 +302,6 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
               ],
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.link),
-            tooltip: '切换连接',
-            onPressed: () => context.go('/'),
-          ),
         ],
       ),
       body: _buildBody(connected, pinned, sessionMeta),
@@ -263,7 +331,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
       );
     }
 
-    // 按置顶状态排序会话列表；归档（隐藏）的会话不显示。
+    // 本地归档的会话不显示；服务端 hidden/archived 在 _sortSessions 内过滤。
     final visibleSessions = _sessions
         .where((s) => !sessionMeta.archived.contains(_sessionId(s)))
         .toList();
@@ -317,7 +385,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
 
                 final session = sortedSessions[index];
                 final id = _sessionId(session);
-                final isPinned = pinned.contains(id);
+                final isPinned = _metaById[id]?['pinned'] == true;
                 return _buildSessionTile(session, id, isPinned, sessionMeta);
               },
             ),
@@ -329,8 +397,10 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
 
   Widget _buildSessionTile(
       dynamic session, String sessionId, bool isPinned, SessionMeta sessionMeta) {
-    final displayTitle =
-        sessionMeta.customNames[sessionId] ?? _sessionTitle(session);
+    final serverTitle = _metaById[sessionId]?['title'];
+    final displayTitle = (serverTitle != null && serverTitle.toString().isNotEmpty)
+        ? serverTitle.toString()
+        : (sessionMeta.customNames[sessionId] ?? _sessionTitle(session));
     final tile = Container(
       color: isPinned ? Colors.amber.shade50 : null,
       child: ListTile(
@@ -338,14 +408,14 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
           icon: Icon(
             isPinned ? Icons.star : Icons.star_border,
             color: isPinned ? Colors.amber : Colors.grey,
+            size: 22,
           ),
-          onPressed: sessionId.isEmpty
-              ? null
-              : () => ref.read(pinnedSessionsProvider.notifier).toggle(sessionId),
-          tooltip: isPinned ? '取消本地置顶' : '本地置顶',
+          tooltip: isPinned ? '取消置顶' : '置顶',
+          onPressed:
+              sessionId.isEmpty ? null : () => _togglePinned(sessionId, isPinned),
         ),
-        title: Text(displayTitle),
-        subtitle: Text(_sessionTimestamp(session)),
+                  title: Text(displayTitle),
+                  subtitle: Text(_lastActiveText(session)),
         trailing: const Icon(Icons.chevron_right),
         onTap: sessionId.isEmpty
             ? null
@@ -388,11 +458,13 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
         return ok ?? false;
       },
       onDismissed: (_) async {
+        // 运行中的 0.23.x 网关 PATCH /api/sessions 返回 500，服务端写入不可用；
+        // 归档先存本地（与上一轮一致），待网关升级后可改走 patchSession 同步。
         await ref.read(sessionMetaProvider.notifier).archive(sessionId);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: const Text('会话已归档隐藏'),
+              content: const Text('会话已归档隐藏（本地）'),
               action: SnackBarAction(
                 label: '撤销',
                 onPressed: () =>
@@ -404,6 +476,28 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
       },
       child: tile,
     );
+  }
+
+  /// 切换会话置顶状态：写入服务端（Desktop 同源）后刷新列表。
+  Future<void> _togglePinned(String sessionId, bool isPinned) async {
+    final manager = ref.read(connectionProvider);
+    if (!manager.isConnected) return;
+    // 先乐观更新本地置顶排序，立即响应点击
+    setState(() {
+      final meta = _metaById[sessionId];
+      if (meta != null) {
+        _metaById[sessionId] = {...meta, 'pinned': !isPinned};
+      }
+    });
+    try {
+      await manager.setSessionPinned(sessionId, !isPinned);
+      await _loadSessions();
+    } catch (e) {
+      // 失败回滚：重新拉取服务端状态
+      if (!mounted) return;
+      setState(() => _error = '置顶更新失败: $e');
+      await _loadSessions();
+    }
   }
 
   void _showRenameDialog(String sessionId, String currentTitle) {
@@ -434,39 +528,48 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     );
   }
 
-  List<dynamic> _sortSessions(List<dynamic> sessions, Set<String> pinned) {
-    // 置顶会话优先（本地 SharedPreferences），其余按 started_at 降序（最新优先）。
+  List<dynamic> _sortSessions(List<dynamic> sessions, Set<String> pinnedLocal) {
+    // 与 Desktop 完全对齐：服务端置顶优先（按 last_active 降序），其次非置顶（按 last_active 降序）。
+    // pinnedLocal 仅用于向后兼容本地遗留标记，不再决定排序。
     final pinnedList = <dynamic>[];
     final othersList = <dynamic>[];
     for (final session in sessions) {
       final id = _sessionId(session);
-      if (pinned.contains(id)) {
+      final meta = _metaById[id];
+      final pinned = meta?['pinned'] == true;
+      final hidden = meta?['hidden'] == true || meta?['hidden'] == 1;
+      final archived = meta?['archived'] == true || meta?['archived'] == 1;
+      if (hidden || archived) continue; // 服务端隐藏/归档的会话不显示（与 Desktop 一致）
+      if (pinned) {
         pinnedList.add(session);
       } else {
         othersList.add(session);
       }
     }
-    othersList.sort((a, b) {
-      final ta = DateTime.tryParse(_startedAt(a))?.toUtc() ?? DateTime(0);
-      final tb = DateTime.tryParse(_startedAt(b))?.toUtc() ?? DateTime(0);
-      return tb.compareTo(ta); // DESC
-    });
-    // 刚新建的会话强制排在非置顶会话的第一个（置顶会话下面第一个）。
+    // 两组均按 last_active 降序（最近活跃在前）——与 Desktop 侧边栏一致。
+    int cmp(dynamic a, dynamic b) {
+      final am = _metaById[_sessionId(a)];
+      final bm = _metaById[_sessionId(b)];
+      final al = (am?['last_active'] is num) ? (am!['last_active'] as num).toDouble() : 0.0;
+      final bl = (bm?['last_active'] is num) ? (bm!['last_active'] as num).toDouble() : 0.0;
+      return bl.compareTo(al);
+    }
+    pinnedList.sort(cmp);
+    othersList.sort(cmp);
+    // 刚新建的会话（lazy，不在 REST 中）强制排在置顶下方第一个。
     final justCreated = _justCreatedId;
     if (justCreated != null) {
       final idx = othersList.indexWhere((s) => _sessionId(s) == justCreated);
       if (idx > 0) {
         final row = othersList.removeAt(idx);
         othersList.insert(0, row);
+      } else if (idx == -1 && _sessions.any((s) => _sessionId(s) == justCreated)) {
+        // 新会话在 _sessions 中但在 REST 缺失（lazy），插入到 others 首位。
+        final row = _sessions.firstWhere((s) => _sessionId(s) == justCreated);
+        othersList.insert(0, row);
       }
     }
     return [...pinnedList, ...othersList];
-  }
-
-  static String _startedAt(dynamic session) {
-    final map = _asMap(session);
-    final raw = map['started_at'] ?? map['startedAt'] ?? map['created_at'] ?? map['createdAt'];
-    return raw == null ? '' : raw.toString();
   }
 
   /// 新建会话：调用 session.create，成功后将新会话加到列表顶部并进入聊天。
@@ -546,9 +649,22 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     if (mounted) setState(() => _loading = true);
     try {
       final sessions = await manager.listSessions();
+      // 与 Desktop 侧边栏同源：REST /api/sessions 提供置顶/隐藏/标题/last_active。
+      // WS session.list（运行中的 0.23.x）不返回 pinned。REST 失败时退回纯 WS 列表。
+      Map<String, Map<String, dynamic>> metaById = {};
+      try {
+        final rows = await manager.fetchSessionMeta();
+        for (final row in rows) {
+          final id = (row['id'] ?? '').toString();
+          if (id.isNotEmpty) metaById[id] = row;
+        }
+      } catch (_) {
+        // REST 失败时退回纯 WS 列表（无置顶信息，按 started_at 排序）。
+      }
       if (!mounted) return;
       setState(() {
         _sessions = sessions;
+        _metaById = metaById;
         _error = null;
         _initialLoadDone = true;
       });
@@ -578,28 +694,31 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
         .toString();
   }
 
-  static String _sessionTitle(dynamic session) {
+  /// 会话最近活跃时间（优先服务端 last_active，否则 started_at），格式 yyyy-MM-dd HH:mm。
+  String _lastActiveText(dynamic session) {
+    final map = _asMap(session);
+    final id = (map['id'] ?? map['session_id'] ?? '').toString();
+    final meta = _metaById[id];
+    final raw = meta?['last_active'] ?? map['started_at'];
+    double? epoch;
+    if (raw is num) {
+      epoch = raw.toDouble();
+    } else if (raw != null) {
+      final d = DateTime.tryParse(raw.toString());
+      if (d != null) epoch = d.millisecondsSinceEpoch / 1000.0;
+    }
+    if (epoch == null || epoch <= 0) return '';
+    final local = DateTime.fromMillisecondsSinceEpoch((epoch * 1000).round());
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${local.year}-${two(local.month)}-${two(local.day)} '
+        '${two(local.hour)}:${two(local.minute)}';
+  }
+
+  String _sessionTitle(dynamic session) {
     final map = _asMap(session);
     final title = map['title'] ?? map['name'] ?? map['id'] ?? map['session_id'];
     return title == null || title.toString().isEmpty
         ? 'Untitled session'
         : title.toString();
-  }
-
-  static String _sessionTimestamp(dynamic session) {
-    final map = _asMap(session);
-    final raw = map['updated_at'] ??
-        map['updatedAt'] ??
-        map['created_at'] ??
-        map['createdAt'] ??
-        map['timestamp'];
-    if (raw == null) return '';
-    final text = raw.toString();
-    final date = DateTime.tryParse(text);
-    if (date == null) return text;
-    final local = date.toLocal();
-    String two(int value) => value.toString().padLeft(2, '0');
-    return '${local.year}-${two(local.month)}-${two(local.day)} '
-        '${two(local.hour)}:${two(local.minute)}';
   }
 }

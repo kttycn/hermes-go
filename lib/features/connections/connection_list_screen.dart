@@ -45,12 +45,13 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
     state = state.where((c) => c.id != id).toList();
   }
 
-  Future<void> updateOnlineStatus(String id, bool isOnline) async {
+  Future<void> updateOnlineStatus(String id, bool isOnline, {int? latencyMs}) async {
     final index = state.indexWhere((c) => c.id == id);
     if (index < 0) return;
     
     final updatedList = List<SavedConnection>.from(state);
-    updatedList[index] = updatedList[index].copyWith(isOnline: isOnline);
+    updatedList[index] = updatedList[index]
+        .copyWith(isOnline: isOnline, latencyMs: isOnline ? latencyMs : null);
     state = updatedList;
     
     // 异步保存到持久化存储
@@ -71,22 +72,26 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
       SavedConnection connection, Dio dio) async {
     try {
       final url = 'http://${connection.host}:${connection.port}/health';
+      final sw = Stopwatch()..start();
       await dio.get(url);
+      sw.stop();
       if (mounted) {
-        updateOnlineStatus(connection.id, true);
+        updateOnlineStatus(connection.id, true, latencyMs: sw.elapsedMilliseconds);
       }
     } catch (_) {
       // 尝试探测登录端点
       try {
         final url =
             'http://${connection.host}:${connection.port}/auth/password-login';
+        final sw = Stopwatch()..start();
         await dio.post(
           url,
           data: {'provider': 'basic', 'username': 'probe', 'password': 'probe'},
           options: Options(contentType: 'application/json'),
         );
+        sw.stop();
         if (mounted) {
-          updateOnlineStatus(connection.id, true);
+          updateOnlineStatus(connection.id, true, latencyMs: sw.elapsedMilliseconds);
         }
       } catch (e) {
         // 任何响应都表示服务在线（即使是401）
@@ -94,7 +99,7 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
             (e.type == DioExceptionType.badResponse ||
                 e.response?.statusCode != null);
         if (mounted) {
-          updateOnlineStatus(connection.id, isOnline);
+          updateOnlineStatus(connection.id, isOnline, latencyMs: null);
         }
       }
     }
@@ -110,6 +115,9 @@ class ConnectionListScreen extends ConsumerStatefulWidget {
 }
 
 class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
+  /// 每 10 秒重新探测一次在线状态与时延，保证列表显示的是实时值。
+  Timer? _probeTimer;
+
   @override
   void initState() {
     super.initState();
@@ -119,6 +127,17 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
         ref.read(savedConnectionsProvider.notifier).refreshOnlineStatus();
       }
     });
+    _probeTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (mounted) {
+        ref.read(savedConnectionsProvider.notifier).refreshOnlineStatus();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _probeTimer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -326,7 +345,7 @@ class _ConnectionCard extends StatelessWidget {
                         ),
                   ),
                 ),
-                _OnlineBadge(isOnline: connection.isOnline),
+                _OnlineBadge(isOnline: connection.isOnline, latencyMs: connection.latencyMs),
               ],
             ),
             const SizedBox(height: 8),
@@ -378,8 +397,9 @@ class _ConnectionCard extends StatelessWidget {
 
 class _OnlineBadge extends StatelessWidget {
   final bool isOnline;
+  final int? latencyMs;
 
-  const _OnlineBadge({required this.isOnline});
+  const _OnlineBadge({required this.isOnline, this.latencyMs});
 
   @override
   Widget build(BuildContext context) {
@@ -402,7 +422,9 @@ class _OnlineBadge extends StatelessWidget {
           ),
           const SizedBox(width: 4),
           Text(
-            isOnline ? '在线' : '离线',
+            isOnline
+                ? (latencyMs != null ? '${latencyMs}ms' : '在线')
+                : '离线',
             style: TextStyle(
               fontSize: 12,
               color: isOnline ? Colors.green.shade800 : Colors.grey.shade600,
