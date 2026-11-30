@@ -166,3 +166,38 @@
 - `flutter analyze`：**No issues found**
 - `flutter build apk --debug`：**成功**（38.0s）
 - 真机（LDPlayer）全流程：连接列表时延 → 登录 → 会话列表时延 → 置顶 → 取消置顶，全部通过
+
+---
+
+## 追加迭代（2026-12-01 02:4x）：顶栏布局 + 聊天页网络状态 + 置顶自动同步
+
+| # | 需求 | 实现 | 验证 |
+|---|------|------|------|
+| 1 | 会话列表右上角网络状态与新建会话按钮交换位置，状态紧跟「Hermes Go」，确保时延可见 | 状态指示移入 `AppBar.title` 的 `Row`（`Hermes Go` + 状态灯 + `NNms`），`actions` 只留新建会话按钮 → 时延不再被右侧按钮挤压 | ✅ 截图 18：`Hermes Go ● 20ms`，最右为 ⊕，时延完整可见 |
+| 2 | 进入会话后在模型右侧增加网络状态，与模型平铺且美观 | 输入区改为 `Row[Flexible(模型 ActionChip), 8px, 网络状态胶囊]`；胶囊为圆角描边 + 状态灯 + `NNms`，与 chip 同高；模型名过长走省略号，不挤压状态 | ✅ 截图 20：左 `group/probe2`、右 `● 13ms`，同行对齐无重叠 |
+| 3 | Desktop 改置顶后 hermes-go 不自动刷新，需手工下拉 | 新增 **10 秒静默同步** + **前后台切换回前台立即同步**；用内容指纹（id/标题/pinned/hidden/archived/last_active）比对，只有真变化才重建 UI，避免每 10 秒闪烁；静默失败不打扰用户 | ✅ 见下方实测 |
+
+### 需求 3 实测（全程不触碰屏幕，排除手工下拉）
+
+通过 API Server(8642) 模拟 Desktop 端改置顶，然后**静置 13 秒**再截图：
+
+| 步骤 | 服务端 | app 表现（无任何手动操作） |
+|------|--------|--------------------------|
+| 把「项目进展如何」置为 pinned=true | total pinned 5 → **6** | ✅ 该会话自动进入黄色置顶区（按 last_active 排第 3），截图 19 |
+| 再置为 pinned=false | total pinned 6 → **5** | ✅ 该会话自动离开置顶区、回到白色区域并变空心星 |
+
+### 顺带重构：时延探测收敛为单一数据源
+
+新增 `lib/core/connection/connection_latency.dart`（`connectionLatencyProvider`）：
+
+- 会话列表与聊天页**共用一条 10 秒定时器**，两处数值始终一致，不再各自轮询。
+- 用 `ref.listen(..., fireImmediately: true)` 监听连接状态，从根上解决「已连接状态下进入页面不开始测量」的问题（上一轮是在 `initState` 里打补丁，这次改为 provider 内建）。
+- 断开时置空并停表，`dispose` 关闭定时器 / 订阅 / Dio。
+
+### 本轮验收
+
+- `flutter analyze`：**No issues found**
+- `flutter build apk --debug`：**成功**（43.5s）
+- 真机（LDPlayer）：顶栏布局 → 进入会话看模型+网络状态 → 模拟 Desktop 置顶/取消置顶自动同步，全部通过
+
+新增截图：18_session_appbar_latency.png / 19_auto_sync_pin.png / 20_chat_model_net.png

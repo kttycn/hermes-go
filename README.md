@@ -7,10 +7,11 @@ Hermes Go 是一个 Flutter 移动客户端，用于连接 [Hermes Dashboard](ht
 - **多连接管理**：预设/新建/编辑/删除连接，每 10 秒探测在线状态；**在线显示实时时延（如 `14ms`）**，离线显示「离线」
 - **连接切换**：选择一个在线连接登录，配置本地持久化
 - **会话管理**：登录后查看全部会话，可新建会话（同步到 Hermes 服务端，直接进入新会话并排在置顶下方第一），可打开已有会话
+- **置顶自动同步**：Desktop 改置顶后，hermes-go **10 秒内自动跟随**（切回前台立即同步），无需手工下拉；内容无变化时不重建列表，避免闪烁
 - **置顶双向同步**：与 Desktop 读写同一份 `state.db`。点 ☆ 置顶、点 ★ 取消置顶都会写回服务端（API Server `PATCH /api/sessions/{id}`，8642 端口），Desktop 侧边栏随即跟随；读取走 REST `/api/sessions` 的 `pinned` + `last_active`，置顶区按最近活跃降序排最前
 - **会话操作**：长按改名、左滑归档隐藏（可撤销），☆/★ 星标可直接点击切换置顶状态
 - **实时聊天**：加载历史消息，`message.delta` 流式渲染，发送消息 prompt
-- **连接状态**：会话列表右上角为「状态图标 + 实时时延」（每 10 秒刷新），不再显示「已连接」文字
+- **连接状态**：会话列表顶栏「Hermes Go」后紧跟状态灯 + 实时时延（每 10 秒刷新）；聊天页输入框上方与模型并排显示同一时延；均由单一探测源 `connectionLatencyProvider` 提供
 - **会话标题**：顶部显示会话名称，过长自动跑马灯循环滚动
 - **滚动控制**：进入自动滚到最新；上滑查看历史时停止自动滚动并显示「滚动到最新」按钮
 - **模型切换**：输入框旁显示当前模型，点按选择并切换（通过 `/model` 命令同步到 Hermes）
@@ -115,7 +116,7 @@ flutter build apk --release
 - 显示全部会话，点击任意会话进入聊天（历史消息自动加载）
 - 左侧 ☆/★ **可点击切换置顶**：点 ☆ 置顶、点 ★ 取消置顶，写入服务端并与 Desktop 同步；置顶会话排最前（带浅黄高亮），其余按 `started_at` 倒序（最新在上）
   - 需要在「编辑连接」中填写 **API Server 密钥**（主机 `.env` 里的 `API_SERVER_KEY`）。Dashboard 网关（9119）的 `PATCH /api/sessions` 在 0.23.x 上返回 500，故置顶写入走 API Server（8642）
-- 右上 ⊕ **新建会话**：调用 `session.create` 在 Hermes 服务端创建，成功后**直接进入该新会话**；返回列表后它排在置顶会话下面第一个
+- 顶栏：`Hermes Go` 后紧跟状态灯 + 实时时延；最右为 ⊕ **新建会话**（调用 `session.create` 在 Hermes 服务端创建，成功后**直接进入该新会话**；返回列表后它排在置顶会话下面第一个
 - **长按会话**：修改会话名称
 - **左滑会话**：归档并隐藏该会话（带确认 + SnackBar 撤销）
 - 左上 ← 返回连接列表切换连接（右上角已移除断开/切换连接按钮）
@@ -126,7 +127,7 @@ flutter build apk --release
 - **历史**：进入后自动加载并滚到最新内容，与 Hermes Desktop 实时同步（`message.delta` / `message.complete` 事件流）
 - **滚动控制**：向上滑动查看历史时停止自动滚动，右下出现「滚动到最新」圆形按钮，点击回到最新
 - **发送消息**：底部输入框输入 prompt，点击发送；助手回复流式显示
-- **模型切换**：输入框上方显示当前模型，点按弹出模型列表，选择后通过 `/model <name>` 命令切换并同步到 Hermes
+- **模型切换**：输入框上方左侧显示当前模型，点按弹出模型列表，选择后通过 `/model <name>` 命令切换并同步到 Hermes；**右侧并排显示网络状态胶囊**（状态灯 + 实时时延）
 
 ## 项目结构
 
@@ -166,6 +167,9 @@ lib/
 | ![置顶切换](docs/screenshots/15_pin_toggle.png) | 点 ☆ 置顶后该会话进入置顶区（服务端 pinned 已写回，Desktop 同步） |
 | ![会话列表时延](docs/screenshots/16_session_latency.png) | 右上角：⊕ 新建会话 + 绿点 + 实时时延 `36ms`（无「已连接」文字、无断开按钮） |
 | ![连接列表时延](docs/screenshots/17_connection_latency.png) | 连接卡片在线徽章显示实时时延 `14ms` |
+| ![顶栏时延](docs/screenshots/18_session_appbar_latency.png) | 顶栏 `Hermes Go ● 20ms`，新建会话按钮独占最右 |
+| ![自动同步](docs/screenshots/19_auto_sync_pin.png) | Desktop 端改置顶后 app 未做任何操作即自动跟随 |
+| ![聊天页网络状态](docs/screenshots/20_chat_model_net.png) | 模型 `group/probe2` 与网络状态 `● 13ms` 平铺一行 |
 
 ## 依赖
 

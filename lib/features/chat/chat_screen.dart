@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_latency.dart';
 
 class ChatMessage {
   const ChatMessage({required this.role, required this.text});
@@ -292,8 +293,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _buildModelChip(),
-            const SizedBox(height: 4),
+            // 模型与网络状态平铺一行：模型占剩余宽度（长名省略号），状态固定靠右。
+            Row(
+              children: [
+                Flexible(child: _buildModelChip()),
+                const SizedBox(width: 8),
+                _buildNetChip(),
+              ],
+            ),
+            const SizedBox(height: 6),
             Row(
               children: [
                 Expanded(
@@ -329,10 +337,52 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       label: Text(
         _currentModel,
         style: const TextStyle(fontSize: 12),
+        overflow: TextOverflow.ellipsis,
+        maxLines: 1,
       ),
       visualDensity: VisualDensity.compact,
       tooltip: '切换模型',
       onPressed: _showModelPicker,
+    );
+  }
+
+  /// 网络状态胶囊：状态灯 + 实时时延，与模型 chip 同高平铺。
+  Widget _buildNetChip() {
+    final manager = ref.watch(connectionProvider);
+    final latencyMs = ref.watch(connectionLatencyProvider);
+    final connected = manager.isConnected;
+    final color = connected
+        ? Colors.green
+        : manager.isReconnecting
+            ? Colors.orange
+            : Colors.red;
+    final text = connected
+        ? (latencyMs != null ? '${latencyMs}ms' : '…')
+        : manager.isReconnecting
+            ? '重连中'
+            : '离线';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: color.withAlpha(26),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color.withAlpha(90)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.circle, size: 8, color: color),
+          const SizedBox(width: 6),
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: 12,
+              color: color,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
     );
   }
 

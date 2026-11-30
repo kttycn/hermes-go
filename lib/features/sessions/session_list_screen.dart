@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -9,6 +8,7 @@ import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_latency.dart';
 
 /// 置顶会话 ID 列表的 Provider
 final pinnedSessionsProvider =
@@ -154,7 +154,8 @@ class SessionListScreen extends ConsumerStatefulWidget {
   ConsumerState<SessionListScreen> createState() => _SessionListScreenState();
 }
 
-class _SessionListScreenState extends ConsumerState<SessionListScreen> {
+class _SessionListScreenState extends ConsumerState<SessionListScreen>
+    with WidgetsBindingObserver {
   List<dynamic> _sessions = <dynamic>[];
   bool _loading = false;
   Map<String, Map<String, dynamic>> _metaById = {};
@@ -165,64 +166,38 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
   bool? _lastConnected;
   bool _initialLoadDone = false;
 
-  /// 连接时延（毫秒），null=未知/未连接
-  int? _latencyMs;
-  /// 每 10 秒测量一次连接时延的定时器
-  Timer? _latencyTimer;
-  final Dio _latencyDio = Dio()
-    ..options.connectTimeout = const Duration(seconds: 3)
-    ..options.receiveTimeout = const Duration(seconds: 3);
+  /// 每 10 秒静默拉取一次服务端会话元数据，Desktop 改置顶后自动跟随（无需手工下拉）。
+  Timer? _syncTimer;
+  /// 上一次列表内容指纹，用于判断静默同步是否需要重建 UI。
+  String _lastSignature = '';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     Future.microtask(_loadSessions);
-    // 进入页面时若已连接，立即启动时延测量（ref.listen 只在状态变化时触发，
-    // 已连接状态下进入本页不会触发，导致右上角一直显示 …）。
-    Future.delayed(const Duration(milliseconds: 300), () {
-      if (!mounted) return;
-      if (ref.read(connectionProvider).isConnected) {
-        _startLatencyTimer();
+    // 定时静默同步：Desktop 端改置顶/改名后，这里自动跟随，不需要手工下拉。
+    _syncTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (mounted && ref.read(connectionProvider).isConnected) {
+        _loadSessions(silent: true);
       }
     });
   }
 
   @override
   void dispose() {
-    _latencyTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _syncTimer?.cancel();
     super.dispose();
   }
 
-  /// 启动/重启时延测量定时器（每 10 秒测一次）
-  void _startLatencyTimer() {
-    _latencyTimer?.cancel();
-    _measureLatency();
-    _latencyTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      _measureLatency();
-    });
-  }
-
-  /// 停止时延测量（连接断开时）
-  void _stopLatencyTimer() {
-    _latencyTimer?.cancel();
-    _latencyTimer = null;
-  }
-
-  /// 测量 GET /health 的往返毫秒数
-  Future<void> _measureLatency() async {
-    final manager = ref.read(connectionProvider);
-    final config = manager.config;
-    if (!manager.isConnected || config == null) {
-      if (mounted) setState(() => _latencyMs = null);
-      return;
-    }
-    try {
-      final sw = Stopwatch()..start();
-      await _latencyDio.get('${config.baseUrl}/health');
-      sw.stop();
-      if (mounted) setState(() => _latencyMs = sw.elapsedMilliseconds);
-    } catch (_) {
-      if (mounted) setState(() => _latencyMs = null);
+  /// 从后台切回前台时立刻同步一次，避免看到过期的置顶状态。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        mounted &&
+        ref.read(connectionProvider).isConnected) {
+      _loadSessions(silent: true);
     }
   }
 
@@ -232,15 +207,10 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     final pinned = ref.watch(pinnedSessionsProvider);
     final sessionMeta = ref.watch(sessionMetaProvider);
 
+    final latencyMs = ref.watch(connectionLatencyProvider);
+
     ref.listen<ConnectionManager>(connectionProvider, (previous, next) {
       final connected = next.isConnected;
-      // 连接状态变化时管理时延定时器：连接启动测量，断开停止。
-      if (connected) {
-        _startLatencyTimer();
-      } else {
-        _stopLatencyTimer();
-        if (mounted) setState(() => _latencyMs = null);
-      }
       if (_lastConnected == null) {
         _lastConnected = connected;
         // 冷启动时，连接状态可能在 WebSocket 完全就绪前就变为 true
@@ -263,7 +233,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     final connected = manager.isConnected;
     // 在线状态：已连接显示时延（如 12ms），未测到时显示 …；未连接显示状态文字
     final statusText = connected
-        ? (_latencyMs != null ? '${_latencyMs}ms' : '…')
+        ? (latencyMs != null ? '${latencyMs}ms' : '…')
         : manager.isReconnecting
             ? '重连中'
             : '未连接';
@@ -275,7 +245,20 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Hermes Go'),
+        // 网络状态紧跟标题，保证时延始终可见；新建会话按钮独占右侧。
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Hermes Go'),
+            const SizedBox(width: 10),
+            Icon(Icons.circle, size: 10, color: statusColor),
+            const SizedBox(width: 6),
+            Text(
+              statusText,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.normal),
+            ),
+          ],
+        ),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
           onPressed: () => context.go('/'),
@@ -291,16 +274,6 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
                 : const Icon(Icons.add_comment_outlined),
             tooltip: '新建会话',
             onPressed: connected && !_creating ? _createSession : null,
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              children: [
-                Icon(Icons.circle, size: 10, color: statusColor),
-                const SizedBox(width: 6),
-                Text(statusText, style: const TextStyle(fontSize: 12)),
-              ],
-            ),
           ),
         ],
       ),
@@ -633,7 +606,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
     }
   }
 
-  Future<void> _loadSessions() async {
+  Future<void> _loadSessions({bool silent = false}) async {
     final manager = ref.read(connectionProvider);
     if (!manager.isConnected) {
       if (mounted) {
@@ -646,7 +619,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
       return;
     }
 
-    if (mounted) setState(() => _loading = true);
+    if (mounted && !silent) setState(() => _loading = true);
     try {
       final sessions = await manager.listSessions();
       // 与 Desktop 侧边栏同源：REST /api/sessions 提供置顶/隐藏/标题/last_active。
@@ -662,6 +635,11 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
         // REST 失败时退回纯 WS 列表（无置顶信息，按 started_at 排序）。
       }
       if (!mounted) return;
+      // 静默同步时只在内容真的变了才重建，避免每 10 秒无谓刷新/闪烁。
+      if (silent && _signature(sessions, metaById) == _lastSignature) {
+        return;
+      }
+      _lastSignature = _signature(sessions, metaById);
       setState(() {
         _sessions = sessions;
         _metaById = metaById;
@@ -670,10 +648,27 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = '加载会话失败: $e');
+      // 静默同步失败不打扰用户（保留当前列表），下次定时或下拉再试。
+      if (!silent) setState(() => _error = '加载会话失败: $e');
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && !silent) setState(() => _loading = false);
     }
+  }
+
+  /// 列表内容指纹：会话 id/标题 + 服务端置顶/隐藏/归档/最近活跃。
+  /// Desktop 改置顶会改变指纹，从而触发自动刷新。
+  String _signature(
+    List<dynamic> sessions,
+    Map<String, Map<String, dynamic>> metaById,
+  ) {
+    final parts = <String>[];
+    for (final session in sessions) {
+      final id = _sessionId(session);
+      final meta = metaById[id];
+      parts.add('$id|${_sessionTitle(session)}|${meta?['pinned']}|'
+          '${meta?['hidden']}|${meta?['archived']}|${meta?['last_active']}');
+    }
+    return parts.join(';');
   }
 
   static Map<String, dynamic> _asMap(dynamic value) {
