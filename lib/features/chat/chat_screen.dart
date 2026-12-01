@@ -326,7 +326,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final config = manager.config;
     if (config == null) return;
     final connectionId = '${config.host}:${config.port}';
-    _msgCacheKey = 'hermes_go_msg_cache_${connectionId}_${widget.sessionId}';
+    // v2：时间线结构（工具调用为独立条目），与旧版纯文本缓存不兼容，故换 key 作废旧缓存。
+    _msgCacheKey = 'hermes_go_msg_cache_v2_${connectionId}_${widget.sessionId}';
     _draftCacheKey = 'hermes_go_draft_${connectionId}_${widget.sessionId}';
     _usageCacheKey = 'hermes_go_usage_${connectionId}_${widget.sessionId}';
   }
@@ -379,7 +380,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       final raw = prefs.getString(_msgCacheKey!);
       if (raw == null) return;
       final list = jsonDecode(raw) as List;
-      final cached = list.cast<Map<String, dynamic>>().map(_parseMessage).toList();
+      final cached = list
+          .cast<Map<String, dynamic>>()
+          .map(_messageFromCache)
+          .where((m) =>
+              m.text.isNotEmpty ||
+              (m.reasoning?.isNotEmpty ?? false) ||
+              m.toolCalls.isNotEmpty)
+          .toList();
       if (!mounted) return;
       if (cached.isNotEmpty) {
         setState(() {
@@ -394,12 +402,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
-  /// 将当前消息列表写入缓存（最近 50 条），供下次打开优先显示。
+  /// 将当前时间线写入缓存（最近 120 条，含工具条目），供下次打开优先显示。
   Future<void> _writeMsgCache() async {
     if (_msgCacheKey == null) return;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final toSave = _messages.reversed.take(50).toList().reversed.toList();
+      final toSave = _messages.reversed.take(120).toList().reversed.toList();
       await prefs.setString(
           _msgCacheKey!, jsonEncode(toSave.map((m) => _msgToJson(m)).toList()));
     } catch (_) {
@@ -428,6 +436,38 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               'imagePath': tc.imagePath,
             }).toList(),
       };
+
+  /// 从 v2 缓存还原一条时间线条目（完整字段：文本/推理/工具调用）。
+  static ChatMessage _messageFromCache(Map<String, dynamic> map) {
+    final tools = (map['toolCalls'] is List ? map['toolCalls'] as List : const [])
+        .whereType<Map>()
+        .map((t) => _toolCallFromCache(_asMap(t)))
+        .toList();
+    return ChatMessage(
+      role: (map['role'] ?? 'assistant').toString(),
+      text: (map['text'] ?? '').toString(),
+      reasoning: map['reasoning']?.toString(),
+      rendered: map['rendered']?.toString(),
+      status: map['status']?.toString(),
+      isStreaming: false, // 缓存恢复的一律视为已结束，避免残留"生成中"光标
+      toolCalls: tools,
+    );
+  }
+
+  static ToolCall _toolCallFromCache(Map<String, dynamic> map) {
+    return ToolCall(
+      toolId: (map['toolId'] ?? '').toString(),
+      name: (map['name'] ?? '').toString(),
+      args: map['args'],
+      argsText: map['argsText']?.toString(),
+      result: map['result'],
+      resultText: map['resultText']?.toString(),
+      summary: map['summary']?.toString(),
+      status: (map['status'] ?? 'complete').toString(),
+      durationS: _toDouble(map['durationS']),
+      imagePath: map['imagePath']?.toString(),
+    );
+  }
 
   /// 恢复该会话的输入框草稿。
   Future<void> _restoreDraft() async {
@@ -622,6 +662,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final isUser = role == 'user' || role == 'human';
     final scheme = Theme.of(context).colorScheme;
 
+    // 工具调用是独立时间线条目：紧凑卡片，不占 assistant 气泡，保证阅读顺序 = 真实执行顺序。
+    if (role == 'tool') {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Column(
+          children: [
+            for (final tc in message.toolCalls)
+              _buildToolCallBlock(message, tc, index),
+          ],
+        ),
+      );
+    }
+
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
@@ -760,245 +813,220 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 工具调用块：显示工具名+图标、参数（可折叠）、状态、结果摘要/完整结果、耗时。
+  /// 工具调用卡片：标题（图标+名称+状态+耗时）+ 一行意图 + 一行结果摘要，
+  /// 参数与完整输出默认折叠，点击卡片展开。长处理过程只占两三行，不再是杂乱文本。
   Widget _buildToolCallBlock(ChatMessage message, ToolCall tc, int index) {
-    final argsExpanded = _toolArgsExpanded.contains(tc.toolId);
-    final resultExpanded = _toolArgsExpanded.contains('${tc.toolId}_result');
-    final isComplete = tc.status == 'complete' || tc.status == 'error';
+    final expanded = _toolArgsExpanded.contains(tc.toolId);
     final statusColor = switch (tc.status) {
       'complete' => Colors.green,
       'error' => Colors.red,
       'running' => Colors.orange,
       _ => Colors.grey,
     };
+    final intent = _toolIntent(tc);
+    final outcome = _toolOutcome(tc);
+    final scheme = Theme.of(context).colorScheme;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
-          width: double.infinity,
-          margin: const EdgeInsets.only(top: 8),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: statusColor.withAlpha(26),
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.symmetric(vertical: 3),
+      decoration: BoxDecoration(
+        color: statusColor.withAlpha(18),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: statusColor.withAlpha(70)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: statusColor.withAlpha(90)),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                _toolIcon(tc.name),
-                size: 18,
-                color: statusColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
+            onTap: () {
+              setState(() {
+                if (expanded) {
+                  _toolArgsExpanded.remove(tc.toolId);
+                } else {
+                  _toolArgsExpanded.add(tc.toolId);
+                }
+              });
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(_toolIcon(tc.name), size: 15, color: statusColor),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
                           tc.name,
-                          style: const TextStyle(
-                            fontSize: 13,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
                             fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: statusColor.withAlpha(120),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            _statusLabel(tc.status),
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: statusColor,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        if (tc.durationS != null)
-                          Container(
-                            margin: const EdgeInsets.only(left: 6),
-                            child: Text(
-                              '${tc.durationS!.toStringAsFixed(1)}s',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: Colors.grey.shade600,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                    if (tc.argsText != null || tc.args != null) ...[
-                      const SizedBox(height: 6),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () {
-                          setState(() {
-                            if (argsExpanded) {
-                              _toolArgsExpanded.remove(tc.toolId);
-                            } else {
-                              _toolArgsExpanded.add(tc.toolId);
-                            }
-                          });
-                        },
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              argsExpanded
-                                  ? Icons.expand_less
-                                  : Icons.expand_more,
-                              size: 14,
-                              color: Colors.grey.shade600,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              '参数',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: Colors.grey.shade700,
-                              ),
-                            ),
-                          ],
                         ),
                       ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        if (argsExpanded && (tc.argsText != null || tc.args != null)) ...[
-          const SizedBox(height: 8),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.grey.shade50,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.grey.shade200),
-            ),
-            child: SelectableText(
-              tc.argsDisplay,
-              style: const TextStyle(
-                fontSize: 12,
-                height: 1.4,
-                color: Colors.black87,
-                fontFamily: 'monospace',
-              ),
-            ),
-          ),
-        ],
-        if (isComplete && (tc.summary != null ||
-            tc.resultText != null ||
-            tc.result != null)) ...[
-          const SizedBox(height: 8),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.blue.shade50,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.blue.shade200),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (tc.summary != null && tc.summary!.isNotEmpty) ...[
-                  Text(
-                    '结果摘要',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Colors.blue.shade700,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    tc.summary!,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      height: 1.4,
-                      color: Colors.black87,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                if ((tc.resultText != null && tc.resultText!.isNotEmpty) ||
-                    tc.result != null) ...[
-                  InkWell(
-                    borderRadius: BorderRadius.circular(6),
-                    onTap: () {
-                      setState(() {
-                        if (resultExpanded) {
-                          _toolArgsExpanded.remove('${tc.toolId}_result');
-                        } else {
-                          _toolArgsExpanded.add('${tc.toolId}_result');
-                        }
-                      });
-                    },
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          resultExpanded
-                              ? Icons.expand_less
-                              : Icons.expand_more,
-                          size: 14,
-                          color: Colors.grey.shade600,
+                      const SizedBox(width: 6),
+                      Text(
+                        _statusLabel(tc.status),
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: statusColor,
+                          fontWeight: FontWeight.w600,
                         ),
+                      ),
+                      if (tc.durationS != null) ...[
                         const SizedBox(width: 6),
                         Text(
-                          '完整结果',
+                          '${tc.durationS!.toStringAsFixed(1)}s',
                           style: TextStyle(
-                            fontSize: 11,
-                            color: Colors.grey.shade700,
-                          ),
+                              fontSize: 10, color: scheme.onSurfaceVariant),
                         ),
                       ],
-                    ),
+                      const Spacer(),
+                      Icon(
+                        expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 15,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ],
                   ),
-                  if (resultExpanded) ...[
-                    const SizedBox(height: 8),
-                    SelectableText(
-                      tc.resultDisplay,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        height: 1.4,
-                        color: Colors.black87,
-                        fontFamily: 'monospace',
+                  if (intent.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      intent,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.35,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ],
+                  if (outcome != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      outcome,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        height: 1.35,
+                        color: tc.status == 'error'
+                            ? Colors.red.shade700
+                            : scheme.onSurfaceVariant,
                       ),
                     ),
                   ],
                 ],
-              ],
+              ),
             ),
           ),
-        ],
-        if (tc.imagePath != null && tc.imagePath!.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Image.file(
-              File(tc.imagePath!),
-              width: 200,
-              height: 120,
-              fit: BoxFit.cover,
-              errorBuilder: (context, error, stackTrace) =>
-                  Text('图片加载失败: ${tc.imagePath}'),
+          if (expanded) ...[
+            if (tc.argsDisplay.trim().isNotEmpty)
+              _buildToolDetail('参数', tc.argsDisplay),
+            if (tc.resultDisplay.trim().isNotEmpty)
+              _buildToolDetail('完整输出', tc.resultDisplay),
+          ],
+          if (tc.imagePath != null && tc.imagePath!.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.file(
+                  File(tc.imagePath!),
+                  width: 200,
+                  height: 120,
+                  fit: BoxFit.cover,
+                  errorBuilder: (context, error, stackTrace) =>
+                      Text('图片加载失败: ${tc.imagePath}'),
+                ),
+              ),
             ),
-          ),
         ],
-      ],
+      ),
     );
+  }
+
+  /// 展开后的参数/输出详情：等宽字体、可选中复制，限高内部滚动避免撑爆时间线。
+  Widget _buildToolDetail(String label, String content) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label,
+              style: TextStyle(
+                  fontSize: 10,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          const SizedBox(height: 4),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 260),
+            child: SingleChildScrollView(
+              child: SelectableText(
+                content,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  height: 1.4,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 工具意图：优先服务端 context/summary（人话描述），否则按工具类型从参数提取。
+  String _toolIntent(ToolCall tc) {
+    final s = tc.summary?.trim();
+    if (s != null && s.isNotEmpty) return s;
+    final args = tc.args;
+    if (args is Map) {
+      for (final key in const [
+        'command',
+        'path',
+        'pattern',
+        'url',
+        'file_path',
+        'query',
+        'prompt',
+      ]) {
+        final v = args[key];
+        if (v is String && v.isNotEmpty) return v.split('\n').first;
+      }
+    }
+    final text = tc.argsDisplay.trim();
+    if (text.isEmpty) return '';
+    final first = text.split('\n').first;
+    return first.length > 120 ? '${first.substring(0, 120)}…' : first;
+  }
+
+  /// 结果摘要：成功取结果首行，失败取错误首行；无输出且成功则不显示结果行。
+  String? _toolOutcome(ToolCall tc) {
+    if (tc.status != 'complete' && tc.status != 'error') return null;
+    final text = tc.resultDisplay.trim();
+    if (text.isEmpty) {
+      return tc.status == 'error' ? '失败：无错误详情' : null;
+    }
+    final lines =
+        text.split('\n').where((l) => l.trim().isNotEmpty).toList();
+    if (lines.isEmpty) return null;
+    var first = lines.first.trim();
+    if (first.length > 140) first = '${first.substring(0, 140)}…';
+    final more = lines.length > 1 ? '（共 ${lines.length} 行）' : '';
+    return '${tc.status == 'error' ? '失败：' : '结果：'}$first$more';
   }
 
   IconData _toolIcon(String name) {
@@ -1391,6 +1419,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         .listen(_onEvent, onError: (Object e) => _setError('事件流错误: $e'));
   }
 
+  /// 工具条目在时间线中的下标（按 toolId 查找，未找到返回 -1）。
+  int _toolMessageIndex(String toolId) {
+    for (var i = 0; i < _messages.length; i++) {
+      final m = _messages[i];
+      if (m.role == 'tool' && m.toolCalls.any((t) => t.toolId == toolId)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// 结束当前流式 assistant 段：有内容则标记结束，空白占位则移除。
+  /// 工具调用开始时调用，让后续文本另起新段，保证最终回答排在处理过程之后。
+  void _closeStreamingSegment() {
+    final index = _streamingIndex;
+    if (index == null || index >= _messages.length) {
+      _streamingIndex = null;
+      return;
+    }
+    final m = _messages[index];
+    final empty = m.text.isEmpty &&
+        (m.reasoning?.isEmpty ?? true) &&
+        m.toolCalls.isEmpty;
+    if (empty) {
+      _messages.removeAt(index);
+    } else {
+      _messages[index] = m.copyWith(isStreaming: false);
+    }
+    _streamingIndex = null;
+  }
+
   void _onEvent(Map<String, dynamic> frame) {
     final method = frame['method']?.toString() ?? '';
     if (method == '_rpc_error') {
@@ -1526,85 +1585,70 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'tool.start') {
-      // 工具调用开始：在当前消息添加 ToolCall
+      // 工具调用开始：追加独立时间线条目，并结束当前文本段。
       final toolId = payload['tool_id']?.toString();
       final name = payload['name']?.toString() ?? '';
       if (toolId == null || toolId.isEmpty) return;
 
       if (!mounted) return;
       setState(() {
-        final index = _streamingIndex;
-        ChatMessage current;
-        if (index != null && index < _messages.length) {
-          current = _messages[index];
-        } else {
-          current = const ChatMessage(role: 'assistant', text: '', isStreaming: true);
-          _messages.add(current);
-          _streamingIndex = _messages.length - 1;
-        }
         final toolCall = ToolCall(
           toolId: toolId,
           name: name,
           args: payload['args'],
           argsText: payload['args_text']?.toString(),
+          summary:
+              (payload['context'] ?? payload['summary'])?.toString(),
           status: 'running',
         );
-        final existing = current.toolCalls.indexWhere((t) => t.toolId == toolId);
-        final updated = List<ToolCall>.from(current.toolCalls);
+        final existing = _toolMessageIndex(toolId);
         if (existing >= 0) {
-          updated[existing] = toolCall;
+          _messages[existing] =
+              _messages[existing].copyWith(toolCalls: [toolCall]);
         } else {
-          updated.add(toolCall);
+          _closeStreamingSegment();
+          _messages.add(ChatMessage(role: 'tool', toolCalls: [toolCall]));
         }
-        _messages[_streamingIndex!] = current.copyWith(toolCalls: updated, isStreaming: true);
       });
       unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'tool.progress') {
-      // 工具进度：更新对应 toolId 的进度信息
+      // 工具进度：按 toolId 在时间线上定位并更新
       final toolId = payload['tool_id']?.toString();
       if (toolId == null || toolId.isEmpty) return;
 
       if (!mounted) return;
       setState(() {
-        final index = _streamingIndex;
-        if (index == null || index >= _messages.length) return;
-        final current = _messages[index];
-        final toolIndex = current.toolCalls.indexWhere((t) => t.toolId == toolId);
-        if (toolIndex < 0) return;
-        final tc = current.toolCalls[toolIndex];
-        final updated = List<ToolCall>.from(current.toolCalls);
-        updated[toolIndex] = tc.copyWith(
-          status: 'running',
-          args: payload['args'] ?? tc.args,
-        );
-        _messages[index] = current.copyWith(toolCalls: updated);
+        final index = _toolMessageIndex(toolId);
+        if (index < 0) return;
+        final tc = _messages[index].toolCalls.first;
+        _messages[index] = _messages[index].copyWith(toolCalls: [
+          tc.copyWith(status: 'running', args: payload['args'] ?? tc.args),
+        ]);
       });
       unawaited(_writeMsgCache());
     } else if (eventType == 'tool.complete') {
-      // 工具调用完成：更新对应 toolCall
+      // 工具调用完成：更新结果、摘要与耗时
       final toolId = payload['tool_id']?.toString();
       if (toolId == null || toolId.isEmpty) return;
 
       if (!mounted) return;
       setState(() {
-        final index = _streamingIndex;
-        if (index == null || index >= _messages.length) return;
-        final current = _messages[index];
-        final toolIndex = current.toolCalls.indexWhere((t) => t.toolId == toolId);
-        if (toolIndex < 0) return;
-        final tc = current.toolCalls[toolIndex];
-        final updated = List<ToolCall>.from(current.toolCalls);
-        final status = (payload['status']?.toString() ?? 'complete');
-        updated[toolIndex] = tc.copyWith(
-          status: status,
-          result: payload['result'],
-          summary: payload['summary']?.toString(),
-          resultText: payload['result_text']?.toString(),
-          durationS: _toDouble(payload['duration_s']),
-          imagePath: payload['image_path']?.toString(),
-        );
-        _messages[index] = current.copyWith(toolCalls: updated);
+        final index = _toolMessageIndex(toolId);
+        if (index < 0) return;
+        final tc = _messages[index].toolCalls.first;
+        _messages[index] = _messages[index].copyWith(toolCalls: [
+          tc.copyWith(
+            status: (payload['status']?.toString() ?? 'complete'),
+            result: payload['result'],
+            summary: (payload['context'] ?? payload['summary'])?.toString() ??
+                tc.summary,
+            resultText:
+                (payload['result_text'] ?? payload['content'])?.toString(),
+            durationS: _toDouble(payload['duration_s']),
+            imagePath: payload['image_path']?.toString(),
+          ),
+        ]);
       });
       unawaited(_writeMsgCache());
     } else if (eventType == 'message.interim') {
@@ -1882,15 +1926,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return null;
   }
 
+  /// 解析 resume 的历史消息。服务端按时间顺序返回三类条目：
+  /// - {role:'assistant'|'user', text, reasoning?, reasoning_content?, timestamp, row_id}
+  /// - {role:'tool', name, context, tool_call_id, args, content?, timestamp}
+  /// 工具条目转成独立时间线消息，最终回答自然排在处理过程之后。
   static List<ChatMessage> _parseMessages(dynamic raw) {
     if (raw is List) {
       return raw
-          .map(
-            (item) => item is String
-                ? ChatMessage(role: 'assistant', text: item)
-                : _parseMessage(_asMap(item)),
-          )
-          .where((message) => message.text.isNotEmpty)
+          .map((item) => item is String
+              ? ChatMessage(role: 'assistant', text: item)
+              : _parseResumeEntry(_asMap(item)))
+          .where((m) =>
+              m.text.isNotEmpty ||
+              (m.reasoning?.isNotEmpty ?? false) ||
+              m.toolCalls.isNotEmpty)
           .toList();
     }
     if (raw is Map) {
@@ -1903,11 +1952,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return <ChatMessage>[];
   }
 
-  static ChatMessage _parseMessage(Map<String, dynamic> map) {
+  static ChatMessage _parseResumeEntry(Map<String, dynamic> map) {
     final role = (map['role'] ?? map['author'] ?? 'assistant').toString();
+    if (role == 'tool') {
+      final args = map['args'];
+      return ChatMessage(
+        role: 'tool',
+        toolCalls: [
+          ToolCall(
+            toolId: (map['tool_call_id'] ?? '').toString(),
+            name: (map['name'] ?? '').toString(),
+            args: args,
+            argsText: args == null ? null : jsonEncode(args),
+            // context 是服务端给的人话描述（如 "cat ~/.hermes/config.yaml + 1 条命令"），用作意图
+            summary: map['context']?.toString(),
+            resultText: map['content']?.toString(),
+            status: 'complete',
+          ),
+        ],
+      );
+    }
     return ChatMessage(
       role: role,
       text: _extractText(map) ?? '',
+      reasoning:
+          (map['reasoning'] ?? map['reasoning_content'])?.toString(),
     );
   }
 
