@@ -118,6 +118,13 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
   /// 每 10 秒重新探测一次在线状态与时延，保证列表显示的是实时值。
   Timer? _probeTimer;
 
+  /// 连接中 UI 状态：当前正在连接的主机/端口、读秒剩余秒数、连接是否已完成。
+  String? _connectingHost;
+  int? _connectingPort;
+  int _connectSecondsLeft = 0;
+  Timer? _connectTimer;
+  bool _connectCompleted = false;
+
   @override
   void initState() {
     super.initState();
@@ -137,7 +144,179 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
   @override
   void dispose() {
     _probeTimer?.cancel();
+    _connectTimer?.cancel();
     super.dispose();
+  }
+
+  /// 启动“连接中”读秒 UI：显示“尝试连接 host:port (N s)”，读秒 12 秒。
+  void _startConnectingUI(String host, int port) {
+    _connectingHost = host;
+    _connectingPort = port;
+    _connectSecondsLeft = 12;
+    _connectCompleted = false;
+    setState(() {});
+    _connectTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() {
+        _connectSecondsLeft--;
+      });
+      if (_connectSecondsLeft <= 0) {
+        timer.cancel();
+        if (!_connectCompleted && mounted) {
+          // 先保存 host/port，避免清空后取到 null；清掉读秒 UI 再提示。
+          final host = _connectingHost ?? '';
+          final port = _connectingPort ?? 0;
+          setState(() {
+            _connectingHost = null;
+            _connectingPort = null;
+          });
+          _showConnectionUnreachable(host, port);
+        }
+      }
+    });
+  }
+
+  /// 停止“连接中”读秒 UI，标记连接流程已结束。
+  void _stopConnectingUI() {
+    _connectCompleted = true;
+    _connectTimer?.cancel();
+    if (mounted) {
+      setState(() {
+        _connectingHost = null;
+        _connectingPort = null;
+      });
+    }
+  }
+
+  /// 读秒结束后仍不可达：显示明显提示，并给“编辑”入口。
+  void _showConnectionUnreachable(String host, int port) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Row(
+          children: [
+            const Icon(Icons.error_outline, color: Colors.white, size: 20),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                '连接不通：无法连接 $host:$port，请检查手机网络或 Tailscale 是否在线',
+              ),
+            ),
+          ],
+        ),
+        backgroundColor: Colors.red.shade700,
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          label: '编辑',
+          onPressed: () {
+            // 从 provider 读取当前连接列表，找到匹配地址的连接跳转到编辑页。
+            final all = ref.read(savedConnectionsProvider);
+            final idx = all.indexWhere(
+              (c) => c.host == host && c.port == port,
+            );
+            if (idx >= 0) {
+              context.push('/connections/${all[idx].id}');
+            }
+          },
+        ),
+      ));
+  }
+
+  /// 登录失败后的分类错误提示，绝不展示 Dio 原始异常文本。
+  void _showLoginError(SavedConnection connection, String error) {
+    if (!mounted) return;
+    String content;
+    Duration duration;
+    bool showEdit = false;
+    if (error.startsWith('网络不通')) {
+      content =
+          '连接不通：无法连接 ${connection.host}:${connection.port}，请检查手机网络或 Tailscale 是否在线';
+      duration = const Duration(seconds: 6);
+      showEdit = true;
+    } else if (error == '用户名或密码错误') {
+      content = '用户名或密码错误';
+      duration = const Duration(seconds: 4);
+    } else if (error == '登录被拒绝（403）') {
+      content = '登录被拒绝（403）';
+      duration = const Duration(seconds: 4);
+    } else if (error.startsWith('服务器错误')) {
+      content = error;
+      duration = const Duration(seconds: 4);
+    } else {
+      content = error;
+      duration = const Duration(seconds: 4);
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Row(
+          children: [
+            const Icon(Icons.error_outline, color: Colors.white, size: 20),
+            const SizedBox(width: 12),
+            Expanded(child: Text(content)),
+          ],
+        ),
+        backgroundColor: Colors.red.shade700,
+        duration: duration,
+        action: showEdit
+            ? SnackBarAction(
+                label: '编辑',
+                onPressed: () => context.push('/connections/${connection.id}'),
+              )
+            : null,
+      ));
+  }
+
+  Future<void> _handleLogin(SavedConnection connection) async {
+    if (!connection.isValid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先编辑连接，填写完整配置')),
+      );
+      context.push('/connections/${connection.id}');
+      return;
+    }
+
+    if (!connection.isOnline) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('连接离线'),
+          content: Text('${connection.name} 当前离线，是否仍尝试连接？'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('继续'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+
+    // 启动“连接中”读秒 UI（按钮区域/页面底部显示）。
+    _startConnectingUI(connection.host, connection.port);
+
+    final config = connection.toConnectionConfig();
+    final manager = ref.read(connectionProvider);
+    final success = await manager.connect(config);
+
+    _stopConnectingUI();
+    if (!mounted) return;
+
+    if (success) {
+      ref.read(activeConnectionProvider.notifier).state = connection;
+      context.go('/sessions');
+    } else {
+      _showLoginError(connection, manager.lastError ?? '连接失败');
+    }
   }
 
   @override
@@ -149,6 +328,13 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
       appBar: AppBar(
         title: const Text('Hermes Go'),
         actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Text(
+              '1.0.0',
+              style: const TextStyle(fontSize: 11, color: Colors.grey),
+            ),
+          ),
           if (connectionManager.isConnected)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -167,6 +353,11 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
                 ],
               ),
             ),
+          IconButton(
+            icon: const Icon(Icons.settings_outlined),
+            tooltip: '设置（界面风格）',
+            onPressed: () => context.push('/settings'),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: () {
@@ -216,84 +407,18 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
       itemCount: connections.length,
       itemBuilder: (context, index) {
         final connection = connections[index];
+        final isConnecting =
+            _connectingHost == connection.host && _connectingPort == connection.port;
         return _ConnectionCard(
           connection: connection,
           onLogin: () => _handleLogin(connection),
           onEdit: () => context.push('/connections/${connection.id}'),
           onDelete: () => _handleDelete(connection),
+          isConnecting: isConnecting,
+          secondsLeft: isConnecting ? _connectSecondsLeft : 0,
         );
       },
     );
-  }
-
-  Future<void> _handleLogin(SavedConnection connection) async {
-    if (!connection.isValid) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先编辑连接，填写完整配置')),
-      );
-      context.push('/connections/${connection.id}');
-      return;
-    }
-
-    if (!connection.isOnline) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('连接离线'),
-          content: Text('${connection.name} 当前离线，是否仍尝试连接？'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('继续'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-
-    // 显示加载对话框
-    if (mounted) {
-      showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => const Center(child: CircularProgressIndicator()),
-      );
-    }
-
-    final config = connection.toConnectionConfig();
-    final manager = ref.read(connectionProvider);
-    final success = await manager.connect(config);
-
-    if (!mounted) return;
-    Navigator.pop(context); // 关闭加载对话框
-
-    if (success) {
-      ref.read(activeConnectionProvider.notifier).state = connection;
-      context.go('/sessions');
-    } else {
-      final lastError = manager.lastError ?? '连接失败';
-      final String content;
-      final Duration duration;
-      if (lastError.startsWith('网络不通')) {
-        content = '$lastError\n点「编辑」可修改地址/密码';
-        duration = const Duration(seconds: 5);
-      } else {
-        content = lastError;
-        duration = const Duration(seconds: 4);
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(content),
-          backgroundColor: Colors.red,
-          duration: duration,
-        ),
-      );
-    }
   }
 
   Future<void> _handleDelete(SavedConnection connection) async {
@@ -329,12 +454,17 @@ class _ConnectionCard extends StatelessWidget {
   final VoidCallback onLogin;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  /// 当前是否正在对该连接进行“连接中”读秒（与连接列表页共享的 UI 状态）。
+  final bool isConnecting;
+  final int secondsLeft;
 
   const _ConnectionCard({
     required this.connection,
     required this.onLogin,
     required this.onEdit,
     required this.onDelete,
+    this.isConnecting = false,
+    this.secondsLeft = 0,
   });
 
   @override
@@ -373,6 +503,40 @@ class _ConnectionCard extends StatelessWidget {
                     color: Colors.grey.shade500,
                   ),
             ),
+            const SizedBox(height: 12),
+            // 连接中读秒：显示“尝试连接 host:port (N s)”，优先展示在按钮区域上方。
+            if (isConnecting)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.blue.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.blue.shade200),
+                ),
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '尝试连接 ${connection.host}:${connection.port} ($secondsLeft s)',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: Colors.blue,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            // 连接失败后的明显提示（由登录失败后的 SnackBar 承担，此处不再重复）。
+            ,
             const SizedBox(height: 12),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,

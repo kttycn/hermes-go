@@ -165,11 +165,44 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
   String? _error;
   bool? _lastConnected;
   bool _initialLoadDone = false;
+  /// 当前连接 id，用于缓存键隔离。
+  String? _connectionId;
+  /// 缓存的会话清单（按连接 id 隔离），打开界面时优先显示。
+  List<dynamic> _cachedSessions = <dynamic>[];
 
   /// 每 10 秒静默拉取一次服务端会话元数据，Desktop 改置顶后自动跟随（无需手工下拉）。
   Timer? _syncTimer;
   /// 上一次列表内容指纹，用于判断静默同步是否需要重建 UI。
   String _lastSignature = '';
+
+  /// 会话清单缓存 key（带连接 id 做隔离，不同连接互不干扰）。
+  String _sessionsCacheKey(String connectionId) =>
+      'hermes_go_sessions_cache_$connectionId';
+
+  /// 读取指定连接的会话清单缓存。
+  Future<List<dynamic>> _readSessionCache(String connectionId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_sessionsCacheKey(connectionId));
+      if (raw == null) return <dynamic>[];
+      final list = jsonDecode(raw) as List;
+      return list.cast<dynamic>();
+    } catch (_) {
+      return <dynamic>[];
+    }
+  }
+
+  /// 将指定连接的会话清单写入缓存（最多保留最近 200 条）。
+  Future<void> _writeSessionCache(String connectionId, List<dynamic> sessions) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final toSave = sessions.take(200).toList();
+      await prefs.setString(
+          _sessionsCacheKey(connectionId), jsonEncode(toSave));
+    } catch (_) {
+      // 缓存写入失败不影响主流程。
+    }
+  }
 
   @override
   void initState() {
@@ -282,7 +315,11 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
   }
 
   Widget _buildBody(bool connected, Set<String> pinned, SessionMeta sessionMeta) {
-    if (!connected) {
+    // 不可达时若有缓存清单，优先显示缓存（列表不为空），并以标题提示“显示离线缓存”。
+    final showCache = !connected && _cachedSessions.isNotEmpty;
+    final displaySessions = showCache ? _cachedSessions : _sessions;
+
+    if (!connected && !showCache) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -305,7 +342,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
     }
 
     // 本地归档的会话不显示；服务端 hidden/archived 在 _sortSessions 内过滤。
-    final visibleSessions = _sessions
+    final visibleSessions = displaySessions
         .where((s) => !sessionMeta.archived.contains(_sessionId(s)))
         .toList();
     final sortedSessions = _sortSessions(visibleSessions, pinned);
@@ -328,6 +365,22 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
                 IconButton(
                   icon: const Icon(Icons.close, size: 16),
                   onPressed: () => setState(() => _error = null),
+                ),
+              ],
+            ),
+          ),
+        if (showCache)
+          Container(
+            width: double.infinity,
+            color: Colors.amber.shade50,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '显示离线缓存的会话清单（网络恢复后自动刷新）',
+                    style: TextStyle(color: Colors.amber.shade800, fontSize: 12),
+                  ),
                 ),
               ],
             ),
@@ -608,12 +661,26 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
 
   Future<void> _loadSessions({bool silent = false}) async {
     final manager = ref.read(connectionProvider);
+    final connectionId = _connectionIdForManager(manager);
+    if (connectionId != null && _connectionId != connectionId) {
+      // 连接切换：先加载该连接的缓存清单，立即显示，不为空。
+      _connectionId = connectionId;
+      final cached = await _readSessionCache(connectionId);
+      if (mounted && cached.isNotEmpty) {
+        setState(() {
+          _cachedSessions = cached;
+          _sessions = cached;
+          _error = null;
+        });
+      }
+    }
+
     if (!manager.isConnected) {
       if (mounted) {
         setState(() {
-          _sessions = <dynamic>[];
-          _error = null;
+          // 缓存清单在不可达时保留显示，不清空。
           _loading = false;
+          _error = null;
         });
       }
       return;
@@ -640,19 +707,31 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         return;
       }
       _lastSignature = _signature(sessions, metaById);
+      // 将最新清单写入缓存（按连接 id 隔离），供下次打开优先显示。
+      if (connectionId != null) {
+        unawaited(_writeSessionCache(connectionId, sessions));
+      }
       setState(() {
         _sessions = sessions;
+        _cachedSessions = sessions;
         _metaById = metaById;
         _error = null;
         _initialLoadDone = true;
       });
     } catch (e) {
       if (!mounted) return;
-      // 静默同步失败不打扰用户（保留当前列表），下次定时或下拉再试。
+      // 静默同步失败不打扰用户（保留当前列表/缓存），下次定时或下拉再试。
       if (!silent) setState(() => _error = '加载会话失败: $e');
     } finally {
       if (mounted && !silent) setState(() => _loading = false);
     }
+  }
+
+  /// 从 ConnectionManager 推断当前连接 id（配置的 host:port 作为隔离键）。
+  String? _connectionIdForManager(ConnectionManager manager) {
+    final config = manager.config;
+    if (config == null) return null;
+    return '${config.host}:${config.port}';
   }
 
   /// 列表内容指纹：会话 id/标题 + 服务端置顶/隐藏/归档/最近活跃。

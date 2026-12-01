@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_latency.dart';
@@ -132,7 +133,7 @@ class ToolCall {
   String get resultDisplay => resultText ?? _fmt(result) ?? '';
 }
 
-/// 状态条胶囊：图标 + 短文本，紧凑内距保证一行五项放得下。
+/// 状态条胶囊：图标 + 短文本，紧凑内距，支持轻量 pill 样式（两行状态排列）。
 class _StatPill extends StatelessWidget {
   const _StatPill({
     required this.color,
@@ -213,12 +214,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   final _scrollController = ScrollController();
   late final AnimationController _marqueeController;
 
+  /// 当前连接 id（host:port）与会话 id，用于缓存键隔离。
+  /// 会话消息缓存 key（带会话 id + 连接 id 做隔离）。
+  String? _msgCacheKey;
+  /// 已从缓存回填的消息条数（用于缓存命中后不再重复回填）。
+
   /// 输入历史：发送过的消息，最新在前（index 0 = 最近一条），与最近一条相同不重复记录。
   final List<String> _inputHistory = <String>[];
   /// 当前历史浏览位置：-1 = 未在历史中（正常输入/草稿），0 = 最近一条，1 = 上一条…
   int _historyPos = -1;
   /// 进入历史前的草稿，翻回最新（_historyPos 归 -1）时恢复。
   String _draft = '';
+
+  /// 当前会话草稿缓存 key（带会话 id + 连接 id 做隔离）。
+  String? _draftCacheKey;
 
   /// 哪个 reasoning 消息已展开（按消息索引）
   final Set<int> _reasoningExpanded = <int>{};
@@ -274,7 +283,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     };
     _listenEvents();
     _scrollController.addListener(_onScroll);
-    Future.microtask(_resume);
+    // 先确定连接 id 与缓存 key，再恢复缓存，最后异步拉取最新历史。
+    _resolveConnectionId();
+    _restoreDraft();
+    Future.microtask(() async {
+      await _restoreMsgCache();
+      _resume();
+    });
   }
 
   @override
@@ -296,6 +311,114 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _inputFocus.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  /// 解析当前连接 id（host:port）并构建消息缓存 key、草稿缓存 key。
+  /// 同步赋值，保证紧跟其后的缓存恢复能读到有效的 key。
+  void _resolveConnectionId() {
+    final manager = ref.read(connectionProvider);
+    final config = manager.config;
+    if (config == null) return;
+    final connectionId = '${config.host}:${config.port}';
+    _msgCacheKey = 'hermes_go_msg_cache_${connectionId}_${widget.sessionId}';
+    _draftCacheKey = 'hermes_go_draft_${connectionId}_${widget.sessionId}';
+  }
+
+  /// 从 shared_preferences 恢复会话消息缓存，先显示缓存内容（不为空白）。
+  Future<void> _restoreMsgCache() async {
+    if (_msgCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_msgCacheKey!);
+      if (raw == null) return;
+      final list = jsonDecode(raw) as List;
+      final cached = list.cast<Map<String, dynamic>>().map(_parseMessage).toList();
+      if (!mounted) return;
+      if (cached.isNotEmpty) {
+        setState(() {
+          _messages
+            ..clear()
+            ..addAll(cached);
+          _loading = false;
+        });
+      }
+    } catch (_) {
+      // 缓存读取失败不影响主流程，等 resume 返回。
+    }
+  }
+
+  /// 将当前消息列表写入缓存（最近 50 条），供下次打开优先显示。
+  Future<void> _writeMsgCache() async {
+    if (_msgCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final toSave = _messages.reversed.take(50).toList().reversed.toList();
+      await prefs.setString(
+          _msgCacheKey!, jsonEncode(toSave.map((m) => _msgToJson(m)).toList()));
+    } catch (_) {
+      // 缓存写入失败不影响主流程。
+    }
+  }
+
+  /// 把 ChatMessage 序列化为 JSON 可写入 shared_preferences 的 Map。
+  Map<String, dynamic> _msgToJson(ChatMessage m) => {
+        'role': m.role,
+        'text': m.text,
+        'reasoning': m.reasoning,
+        'rendered': m.rendered,
+        'isStreaming': m.isStreaming,
+        'status': m.status,
+        'toolCalls': m.toolCalls.map((tc) => {
+              'toolId': tc.toolId,
+              'name': tc.name,
+              'args': tc.args,
+              'argsText': tc.argsText,
+              'result': tc.result,
+              'resultText': tc.resultText,
+              'summary': tc.summary,
+              'status': tc.status,
+              'durationS': tc.durationS,
+              'imagePath': tc.imagePath,
+            }).toList(),
+      };
+
+  /// 恢复该会话的输入框草稿。
+  Future<void> _restoreDraft() async {
+    if (_draftCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final draft = prefs.getString(_draftCacheKey!) ?? '';
+      if (!mounted) return;
+      if (draft.isNotEmpty) {
+        _inputController.text = draft;
+        _inputController.selection = TextSelection.collapsed(
+            offset: draft.length);
+      }
+    } catch (_) {
+      // 草稿读取失败不影响主流程。
+    }
+  }
+
+  /// 保存该会话的输入框草稿到 shared_preferences。
+  Future<void> _saveDraft(String text) async {
+    if (_draftCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_draftCacheKey!, text);
+    } catch (_) {
+      // 草稿保存失败不影响主流程。
+    }
+  }
+
+  /// 清除该会话的输入框草稿（发送成功后调用）。
+  Future<void> _clearDraft() async {
+    if (_draftCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_draftCacheKey!);
+    } catch (_) {
+      // 忽略
+    }
   }
 
   void _onScroll() {
@@ -885,19 +1008,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 状态条一行五项：模型 | 网络时延 | 缓存命中 | token/s | 上下文水位。
-            // 模型 chip 占剩余宽度（长名省略号），四枚统计胶囊固定宽度紧凑排列。
+            // 状态栏：第一行模型 + 时延；第二行四项数据（上下文大小、水位、缓存命中率、token/sec）。
+            // 第一行：模型 chip 占剩余宽度（长名省略号），实时时延尽可能向右靠。
             Row(
               children: [
                 Flexible(child: _buildModelChip()),
                 const SizedBox(width: 6),
                 _buildNetChip(),
+              ],
+            ),
+            const SizedBox(height: 4),
+            // 第二行：四个轻量胶囊（上下文大小 / 上下文水位 / 缓存命中率 / token/sec），平铺排列。
+            Row(
+              children: [
+                _buildContextSizePill(),
+                const SizedBox(width: 4),
+                _buildContextPill(),
                 const SizedBox(width: 4),
                 _buildHitPill(),
                 const SizedBox(width: 4),
                 _buildTpsPill(),
-                const SizedBox(width: 4),
-                _buildContextPill(),
               ],
             ),
             const SizedBox(height: 6),
@@ -939,7 +1069,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     controller: _inputController,
                     focusNode: _inputFocus,
                     enabled: !_sending,
-                    maxLines: null,
+                    maxLines: 5,
                     minLines: 1,
                     decoration: const InputDecoration(
                       hintText: '输入消息…（↑/↓ 翻历史）',
@@ -948,11 +1078,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     ),
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _send(),
-                    // 用户手动编辑时退出历史浏览态，保留当前文本为草稿。
+                    // 用户手动编辑时退出历史浏览态，并始终保存当前文本为草稿。
                     onChanged: (_) {
                       if (_historyPos >= 0) {
                         _historyPos = -1;
                       }
+                      unawaited(_saveDraft(_inputController.text));
                     },
                   ),
                 ),
@@ -970,19 +1101,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 一行五项空间紧张：模型只显示末段（group/probe2 → probe2），完整名见 tooltip。
-  String get _displayModel {
-    final model = _currentModel;
-    final slash = model.lastIndexOf('/');
-    if (slash >= 0 && slash < model.length - 1) return model.substring(slash + 1);
-    return model;
-  }
-
+  /// 模型 chip：flexible 占剩余宽度，长名省略号，完整名 tooltip。
   Widget _buildModelChip() {
     return ActionChip(
       avatar: const Icon(Icons.memory, size: 15),
       label: Text(
-        _displayModel,
+        _currentModel,
         style: const TextStyle(fontSize: 11.5),
         overflow: TextOverflow.ellipsis,
         maxLines: 1,
@@ -1051,6 +1175,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// 上下文大小胶囊：显示 total（如 4k / 12k），颜色为主色。
+  Widget _buildContextSizePill() {
+    final total = _contextLength;
+    return _StatPill(
+      color: Theme.of(context).colorScheme.primary,
+      icon: Icons.memory,
+      iconSize: 10,
+      text: total == null || total <= 0 ? '--' : _fmtK(total),
+      tooltip: '上下文大小',
+    );
+  }
+
   /// 上下文水位胶囊：已用/总量，颜色随水位升高。
   Widget _buildContextPill() {
     final used = _contextTokens;
@@ -1063,7 +1199,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             ? Colors.red
             : pct >= 50
                 ? Colors.orange
-                : Colors.green;
+                : Theme.of(context).colorScheme.primary;
     final tooltip = (used != null && total != null)
         ? '上下文水位 ${_fmtK(used)} / ${_fmtK(total)} tokens'
         : '上下文水位';
@@ -1204,6 +1340,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           _streamingIndex = _messages.length - 1;
         }
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
       return;
     }
@@ -1229,6 +1366,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           _streamingIndex = _messages.length - 1;
         }
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'reasoning.delta' ||
         eventType == 'thinking.delta') {
@@ -1255,6 +1393,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           _streamingIndex = _messages.length - 1;
         }
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'reasoning.available') {
       // 非流式提供商的完成推理块
@@ -1279,6 +1418,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           _streamingIndex = _messages.length - 1;
         }
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'tool.start') {
       // 工具调用开始：在当前消息添加 ToolCall
@@ -1313,6 +1453,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }
         _messages[_streamingIndex!] = current.copyWith(toolCalls: updated, isStreaming: true);
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'tool.progress') {
       // 工具进度：更新对应 toolId 的进度信息
@@ -1334,6 +1475,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         );
         _messages[index] = current.copyWith(toolCalls: updated);
       });
+      unawaited(_writeMsgCache());
     } else if (eventType == 'tool.complete') {
       // 工具调用完成：更新对应 toolCall
       final toolId = payload['tool_id']?.toString();
@@ -1359,6 +1501,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         );
         _messages[index] = current.copyWith(toolCalls: updated);
       });
+      unawaited(_writeMsgCache());
     } else if (eventType == 'message.interim') {
       // 独立的 interim 消息块（role='assistant'，标记为 interim）
       final text = _stringFrom(payload['text']);
@@ -1373,6 +1516,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         ));
         _streamingIndex = null;
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
     } else if (eventType == 'message.complete') {
       // 消息完成：最终化当前流式消息
@@ -1402,6 +1546,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }
         _streamingIndex = null;
       });
+      unawaited(_writeMsgCache());
       _scrollToBottom();
     }
   }
@@ -1503,6 +1648,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         if (infoModel != null && infoModel.isNotEmpty) {
           _currentModel = infoModel;
         }
+        // resume 返回的最新内容替换显示（缓存内容已先展示，此处替换为最新）。
         _messages
           ..clear()
           ..addAll(messages);
@@ -1510,6 +1656,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         _error = null;
         _userScrolledUp = false;
       });
+      // 把最新内容写入缓存（按会话 id + 连接 id 隔离）。
+      unawaited(_writeMsgCache());
       // 加载完历史消息后滚动到底部（强制，忽略用户滚动状态）
       _scrollToBottom(force: true);
       // 初始统计（命中率等）异步补齐，不阻塞首屏
@@ -1572,6 +1720,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     _historyPos = -1;
     _draft = '';
+    // 发送成功后清空该会话草稿。
+    unawaited(_clearDraft());
 
     // 已发送内容：保留在输入框并处于全选状态，直接输入即可覆盖重发；
     // 按退格可清除后重新编辑，按 ↑/↓ 可翻历史。
