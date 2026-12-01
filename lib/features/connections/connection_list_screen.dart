@@ -5,20 +5,32 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/app_info.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/models/saved_connection.dart';
 
 /// 已保存连接列表的 Provider
 final savedConnectionsProvider =
-    StateNotifierProvider<SavedConnectionsNotifier, List<SavedConnection>>((ref) {
-  return SavedConnectionsNotifier();
+  StateNotifierProvider<SavedConnectionsNotifier, List<SavedConnection>>((ref) {
+return SavedConnectionsNotifier(ref);
 });
 
 /// 当前活跃连接的 Provider
 final activeConnectionProvider = StateProvider<SavedConnection?>((ref) => null);
 
+/// 各连接的服务端 Hermes 版本缓存（key=连接 id）。
+/// 拿到一次后不再重复请求 /api/status；离线或失败时移除，UI 显示为空。
+final serverVersionsProvider = StateProvider<Map<String, String?>>(
+  (ref) => const {},
+);
+
 class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
-  SavedConnectionsNotifier() : super([]) {
+  final Ref ref;
+
+  /// 已发起版本请求的连接 id，避免同一次轮询内重复登录 + 请求。
+  final Set<String> _versionRequestsInFlight = <String>{};
+
+  SavedConnectionsNotifier(this.ref) : super([]) {
     _load();
   }
 
@@ -63,6 +75,8 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
     dio.options.connectTimeout = const Duration(seconds: 3);
     dio.options.receiveTimeout = const Duration(seconds: 3);
 
+    _versionRequestsInFlight.clear();
+
     for (final connection in state) {
       _probeConnection(connection, dio);
     }
@@ -77,6 +91,8 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
       sw.stop();
       if (mounted) {
         updateOnlineStatus(connection.id, true, latencyMs: sw.elapsedMilliseconds);
+        // 在线探测成功后，若该连接尚无版本缓存且未在请求中，顺带请求 /api/status
+        _maybeFetchServerVersion(connection, dio);
       }
     } catch (_) {
       // 尝试探测登录端点
@@ -92,6 +108,7 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
         sw.stop();
         if (mounted) {
           updateOnlineStatus(connection.id, true, latencyMs: sw.elapsedMilliseconds);
+          _maybeFetchServerVersion(connection, dio);
         }
       } catch (e) {
         // 任何响应都表示服务在线（即使是401）
@@ -100,8 +117,46 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
                 e.response?.statusCode != null);
         if (mounted) {
           updateOnlineStatus(connection.id, isOnline, latencyMs: null);
+          if (!isOnline) {
+            // 离线则清空版本缓存
+            ref.read(serverVersionsProvider.notifier).update((m) => {
+              ...m,
+              connection.id: null,
+            });
+          }
         }
       }
+    }
+  }
+
+  /// 若本地尚无该连接的版本缓存且未在请求中，用同一 Dio/Cookie 请求 /api/status 获取 version。
+  Future<void> _maybeFetchServerVersion(
+      SavedConnection connection, Dio dio) async {
+    final versions = ref.read(serverVersionsProvider);
+    if (versions[connection.id] != null ||
+        _versionRequestsInFlight.contains(connection.id)) {
+      return;
+    }
+    _versionRequestsInFlight.add(connection.id);
+    try {
+      final url = 'http://${connection.host}:${connection.port}/api/status';
+      final resp = await dio.get(
+        url,
+        options: Options(validateStatus: (s) => s != null && s < 500),
+      );
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final ver = (resp.data as Map)['version']?.toString();
+        if (ver != null && ver.isNotEmpty) {
+          ref.read(serverVersionsProvider.notifier).update((m) => {
+            ...m,
+            connection.id: ver,
+          });
+        }
+      }
+    } catch (_) {
+      // 静默忽略，版本保持 null，UI 显示为空
+    } finally {
+      _versionRequestsInFlight.remove(connection.id);
     }
   }
 }
@@ -341,7 +396,7 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
             const Text('Hermes go'),
             const SizedBox(width: 6),
             Text(
-              '1.0.0',
+              kAppVersion,
               style: TextStyle(
                 fontSize: 11,
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -445,6 +500,7 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
           isConnecting: isConnecting,
           secondsLeft: isConnecting ? _connectSecondsLeft : 0,
           failText: failText,
+          serverVersion: ref.watch(serverVersionsProvider)[connection.id],
         );
       },
     );
@@ -492,6 +548,9 @@ class _ConnectionCard extends StatelessWidget {
   /// 网络不通时的就地失败横幅文字（仅该连接卡片显示）。
   final String? failText;
 
+  /// 服务端 Hermes 版本号（如 "0.23.5"），来自按连接 ID 缓存的 Provider，与 latencyMs/online 同级。
+  final String? serverVersion;
+
   const _ConnectionCard({
     required this.connection,
     required this.onLogin,
@@ -500,6 +559,7 @@ class _ConnectionCard extends StatelessWidget {
     this.isConnecting = false,
     this.secondsLeft = 0,
     this.failText,
+    this.serverVersion,
   });
 
   @override
@@ -534,6 +594,7 @@ class _ConnectionCard extends StatelessWidget {
                 _OnlineBadge(
                   isOnline: connection.isOnline,
                   latencyMs: connection.latencyMs,
+                  serverVersion: serverVersion,
                 ),
               ],
             ),
@@ -667,8 +728,13 @@ class _ConnectionCard extends StatelessWidget {
 class _OnlineBadge extends StatelessWidget {
   final bool isOnline;
   final int? latencyMs;
+  final String? serverVersion;
 
-  const _OnlineBadge({required this.isOnline, this.latencyMs});
+  const _OnlineBadge({
+    required this.isOnline,
+    this.latencyMs,
+    this.serverVersion,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -690,6 +756,14 @@ class _OnlineBadge extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
+          if (serverVersion != null && serverVersion!.isNotEmpty)
+            Text(
+              'v$serverVersion ',
+              style: TextStyle(
+                fontSize: 11,
+                color: isOnline ? Colors.green.shade800 : Colors.grey.shade600,
+              ),
+            ),
           Text(
             isOnline
                 ? (latencyMs != null ? '${latencyMs}ms' : '在线')

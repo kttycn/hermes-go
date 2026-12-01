@@ -1012,12 +1012,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // 状态栏：第一行模型 + 时延；第二行四项数据（上下文大小、水位、缓存命中率、token/sec）。
-            // 第一行：模型 chip 占剩余宽度（长名省略号），实时时延尽可能向右靠。
+            // 状态栏第一行：模型 chip（flex:4）与实时时延文本（flex:1）平铺整行。
             Row(
               children: [
-                Expanded(child: _buildModelChip()),
-                const SizedBox(width: 8),
-                _buildLatencyText(),
+                Expanded(flex: 4, child: _buildModelChip()),
+                const SizedBox(width: 6),
+                Expanded(flex: 1, child: _buildLatencyText()),
               ],
             ),
             const SizedBox(height: 4),
@@ -1105,25 +1105,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 模型 chip：flexible 占剩余宽度，长名省略号，完整名 tooltip。
+  /// 模型 chip：flexible 占剩余宽度（flex:4），长名省略号，完整名 tooltip，背景胶囊铺满。
   Widget _buildModelChip() {
-    return ActionChip(
-      avatar: const Icon(Icons.memory, size: 15),
-      label: Text(
-        _currentModel,
-        style: const TextStyle(fontSize: 11.5),
-        overflow: TextOverflow.ellipsis,
-        maxLines: 1,
+    return SizedBox(
+      width: double.infinity,
+      child: ActionChip(
+        avatar: const Icon(Icons.memory, size: 15),
+        label: Tooltip(
+          message: _currentModel,
+          child: Text(
+            _currentModel,
+            style: const TextStyle(fontSize: 11.5),
+            overflow: TextOverflow.ellipsis,
+            maxLines: 1,
+          ),
+        ),
+        visualDensity: VisualDensity.compact,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        tooltip: '当前模型：$_currentModel（点击切换）',
+        onPressed: _showModelPicker,
       ),
-      visualDensity: VisualDensity.compact,
-      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      tooltip: '当前模型：$_currentModel（点击切换）',
-      onPressed: _showModelPicker,
     );
   }
 
-  /// 实时时延文本：状态灯 + 完整时延（如 12ms），靠右显示且不省略。
+  /// 实时时延文本：状态灯 + 完整时延（如 12ms），flex:1 靠右显示且不省略，背景胶囊铺满。
   Widget _buildLatencyText() {
     final manager = ref.watch(connectionProvider);
     final latencyMs = ref.watch(connectionLatencyProvider);
@@ -1138,22 +1144,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         : manager.isReconnecting
             ? '重连中'
             : '离线';
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(Icons.circle, size: 8, color: color),
-        const SizedBox(width: 4),
-        Text(
-          text,
-          maxLines: 1,
-          softWrap: false,
-          style: TextStyle(
-            fontSize: 11.5,
-            color: color,
-            fontWeight: FontWeight.w500,
+    return SizedBox(
+      width: double.infinity,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.circle, size: 8, color: color),
+          const SizedBox(width: 4),
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: color,
+              fontWeight: FontWeight.w500,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -1167,38 +1174,46 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             : hit >= 20
                 ? Colors.orange
                 : Colors.red;
-    return _StatPill(
-      color: color,
-      icon: Icons.bolt,
-      iconSize: 10,
-      text: hit == null ? '--' : '${hit.round()}%',
-      tooltip: '缓存命中率（最近一次调用）',
+    return SizedBox(
+      width: double.infinity,
+      child: _StatPill(
+        color: color,
+        icon: Icons.bolt,
+        iconSize: 10,
+        text: hit == null ? '--' : '${hit.round()}%',
+        tooltip: '缓存命中率（最近一次调用）',
+      ),
     );
   }
 
   /// 每秒输出 token 数胶囊。
   Widget _buildTpsPill() {
     final tps = _tokensPerSec;
-    return _StatPill(
-      color: tps == null ? Colors.grey : Theme.of(context).colorScheme.primary,
-      icon: Icons.speed,
-      iconSize: 10,
-      text: tps == null
-          ? '--'
-          : '${tps < 10 ? tps.toStringAsFixed(1) : tps.round()} t/s',
-      tooltip: '生成速度（token/秒）',
+    return SizedBox(
+      width: double.infinity,
+      child: _StatPill(
+        color: tps == null ? Colors.grey : Theme.of(context).colorScheme.primary,
+        icon: Icons.speed,
+        iconSize: 10,
+        text: tps == null
+            ? '--'
+            : '${tps < 10 ? tps.toStringAsFixed(1) : tps.round()} t/s',
+        tooltip: '生成速度（token/秒）',
+      ),
     );
   }
 
-  /// 上下文大小胶囊：显示 total（如 4k / 12k），颜色为主色。
   Widget _buildContextSizePill() {
     final total = _contextLength;
-    return _StatPill(
-      color: Theme.of(context).colorScheme.primary,
-      icon: Icons.memory,
-      iconSize: 10,
-      text: total == null || total <= 0 ? '--' : _fmtK(total),
-      tooltip: '上下文大小',
+    return SizedBox(
+      width: double.infinity,
+      child: _StatPill(
+        color: Theme.of(context).colorScheme.primary,
+        icon: Icons.memory,
+        iconSize: 10,
+        text: total == null || total <= 0 ? '--' : _fmtK(total),
+        tooltip: '上下文大小',
+      ),
     );
   }
 
@@ -1218,12 +1233,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final tooltip = (used != null && total != null)
         ? '上下文水位 ${_fmtK(used)} / ${_fmtK(total)} tokens'
         : '上下文水位';
-    return _StatPill(
-      color: color,
-      icon: Icons.water_drop,
-      iconSize: 10,
-      text: pct == null ? '--' : '${pct.round()}%',
-      tooltip: tooltip,
+    return SizedBox(
+      width: double.infinity,
+      child: _StatPill(
+        color: color,
+        icon: Icons.water_drop,
+        iconSize: 10,
+        text: pct == null ? '--' : '${pct.round()}%',
+        tooltip: tooltip,
+      ),
     );
   }
 
@@ -1566,30 +1584,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
-  /// session.usage 事件：tokens_per_s / context_tokens / cache_read_tokens 等。
+  /// session.usage 事件：tokens_per_s / context_tokens / context_length / cache_hit_pct 等。
   /// 字段可能平铺在 payload，也可能嵌在 payload.usage（状态栏视图）里。
   void _applyUsage(Map<String, dynamic> payload) {
     final u = _asMap(payload['usage']);
     dynamic pick(String key) => payload[key] ?? u[key];
 
-    final tps = _toDouble(pick('tokens_per_s'));
-    final ctxTokens = _toInt(pick('context_tokens'));
-    final ctxLen = _toInt(pick('context_length'));
-    final cacheRead = _toInt(pick('cache_read_tokens'));
-    final promptTok =
-        _toInt(pick('last_prompt_tokens')) ?? _toInt(pick('prompt_tokens'));
+    // 上下文相关：优先使用 context_max / context_used，回退到旧字段
+    final contextMax = _toInt(pick('context_max'));
+    final contextUsed = _toInt(pick('context_used'));
+    final _contextLength = contextMax ?? _toInt(pick('context_length'));
+    final _contextTokens = contextUsed ?? _toInt(pick('context_tokens'));
 
-    double? hit;
-    if (cacheRead != null && promptTok != null && promptTok > 0) {
-      hit = (cacheRead / promptTok) * 100;
-    }
+    // TPS：优先 avg_tps，回退 tokens_per_s
+    final _tokensPerSec = _toDouble(pick('avg_tps')) ?? _toDouble(pick('tokens_per_s'));
+
+    // 缓存命中率：优先 cache_hit_pct，否则沿用原有 cache_read/prompt 计算
+    final _cacheHitPct = _toDouble(pick('cache_hit_pct')) ??
+        (_toInt(pick('cache_read_tokens')) != null &&
+                _toInt(pick('last_prompt_tokens')) != null &&
+                _toInt(pick('last_prompt_tokens'))! > 0
+            ? (_toInt(pick('cache_read_tokens'))! /
+                _toInt(pick('last_prompt_tokens'))!) *
+                100
+            : null);
 
     if (!mounted) return;
     setState(() {
-      if (tps != null && tps > 0) _tokensPerSec = tps;
-      if (ctxTokens != null) _contextTokens = ctxTokens;
-      if (ctxLen != null && ctxLen > 0) _contextLength = ctxLen;
-      if (hit != null) _cacheHitPct = hit;
+      if (_tokensPerSec != null && _tokensPerSec > 0) this._tokensPerSec = _tokensPerSec;
+      if (_contextTokens != null) this._contextTokens = _contextTokens;
+      if (_contextLength != null && _contextLength > 0) this._contextLength = _contextLength;
+      if (_cacheHitPct != null) this._cacheHitPct = _cacheHitPct;
     });
   }
 

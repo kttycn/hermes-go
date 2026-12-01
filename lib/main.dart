@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -77,9 +78,18 @@ class HermesGoApp extends ConsumerWidget {
     return MaterialApp.router(
       title: 'Hermes go',
       debugShowCheckedModeBanner: false,
+      // 中文本地化：文本选择工具栏、对话框按钮等显示为中文。
+      localizationsDelegates: const [
+        GlobalMaterialLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+      ],
+      supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+      locale: const Locale('zh', 'CN'),
       theme: lightTheme,
       darkTheme: darkTheme,
       themeMode: themeMode,
+
       routerConfig: router,
       builder: (context, child) => _LifecycleObserver(child: child!),
     );
