@@ -21,7 +21,11 @@ class ConnectionManager extends ChangeNotifier {
   }
 
   final GatewayRpc rpc = GatewayRpc();
-  final Dio _dio = Dio();
+  final Dio _dio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 5),
+    receiveTimeout: const Duration(seconds: 10),
+    sendTimeout: const Duration(seconds: 10),
+  ));
 
   ConnectionConfig? _config;
   bool _connected = false;
@@ -287,11 +291,57 @@ class ConnectionManager extends ChangeNotifier {
       _setConnected(true);
       return true;
     } catch (e) {
-      lastError = e.toString();
+      lastError = _friendlyError(e, config);
       _setConnected(false);
       if (!_manualDisconnect && !_disposed) _scheduleReconnect();
       return false;
     }
+  }
+
+  /// 将 Dio/网络异常转化为面向用户的友好中文提示，避免把 Dio 原始异常文本直接展示给用户。
+  static String _friendlyError(Object e, ConnectionConfig config) {
+    final String networkUnreachable =
+        '网络不通：无法连接 ${config.host}:${config.port}，请检查手机网络或 Tailscale 是否在线';
+
+    if (e is DioException) {
+      switch (e.type) {
+        case DioExceptionType.connectionTimeout:
+        case DioExceptionType.sendTimeout:
+        case DioExceptionType.receiveTimeout:
+        case DioExceptionType.connectionError:
+          return networkUnreachable;
+        case DioExceptionType.badCertificate:
+          return 'HTTPS 证书校验失败';
+        case DioExceptionType.badResponse:
+          final statusCode = e.response?.statusCode;
+          if (statusCode == 401) {
+            return '用户名或密码错误';
+          }
+          if (statusCode == 403) {
+            return '登录被拒绝（403）';
+          }
+          if (statusCode != null) {
+            return '服务器错误（HTTP $statusCode）';
+          }
+          return '网络错误：${e.message ?? e.error ?? '未知'}';
+        case DioExceptionType.cancel:
+          return '连接已取消';
+        default:
+          final msg = e.message ?? '';
+          if (msg.contains('SocketException') ||
+              msg.contains('Connection refused') ||
+              msg.contains('Failed host lookup')) {
+            return networkUnreachable;
+          }
+          return '网络错误：${e.message ?? e.error ?? '未知'}';
+      }
+    }
+
+    if (e is TimeoutException) {
+      return networkUnreachable;
+    }
+
+    return '连接失败：$e';
   }
 
   /// 指数退避重连：1s -> 2s -> 4s -> 8s -> 16s -> 30s（最大 30s）。

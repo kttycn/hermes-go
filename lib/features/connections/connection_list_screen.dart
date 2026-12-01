@@ -276,10 +276,21 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
       ref.read(activeConnectionProvider.notifier).state = connection;
       context.go('/sessions');
     } else {
+      final lastError = manager.lastError ?? '连接失败';
+      final String content;
+      final Duration duration;
+      if (lastError.startsWith('网络不通')) {
+        content = '$lastError\n点「编辑」可修改地址/密码';
+        duration = const Duration(seconds: 5);
+      } else {
+        content = lastError;
+        duration = const Duration(seconds: 4);
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(manager.lastError ?? '连接失败'),
+          content: Text(content),
           backgroundColor: Colors.red,
+          duration: duration,
         ),
       );
     }
