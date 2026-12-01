@@ -1,16 +1,181 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_latency.dart';
 
+/// 单条会话消息。不可变，流式更新时通过 copyWith 产生新实例。
 class ChatMessage {
-  const ChatMessage({required this.role, required this.text});
+  const ChatMessage({
+    required this.role,
+    this.text = '',
+    this.reasoning,
+    this.rendered,
+    this.toolCalls = const [],
+    this.isStreaming = false,
+    this.status,
+  });
 
+  /// 'user' | 'assistant' | 'system' | 'tool'
   final String role;
+  /// 普通回复文本（message.delta / message.complete 的 text）
   final String text;
+  /// 思考/推理过程文本（reasoning.delta / thinking.delta / reasoning.available）
+  final String? reasoning;
+  /// message.delta 的 rendered 字段，优先于 text 显示
+  final String? rendered;
+  /// 工具调用列表（tool.start / tool.complete / tool.progress）
+  final List<ToolCall> toolCalls;
+  /// 是否正在流式（占位消息或 delta 未完结）
+  final bool isStreaming;
+  /// 'complete' | 'error' | 'interrupted'
+  final String? status;
+
+  ChatMessage copyWith({
+    String? role,
+    String? text,
+    String? reasoning,
+    String? rendered,
+    List<ToolCall>? toolCalls,
+    bool? isStreaming,
+    String? status,
+  }) {
+    return ChatMessage(
+      role: role ?? this.role,
+      text: text ?? this.text,
+      reasoning: reasoning ?? this.reasoning,
+      rendered: rendered ?? this.rendered,
+      toolCalls: toolCalls ?? this.toolCalls,
+      isStreaming: isStreaming ?? this.isStreaming,
+      status: status ?? this.status,
+    );
+  }
+}
+
+/// 单个工具调用的完整记录。
+class ToolCall {
+  const ToolCall({
+    required this.toolId,
+    required this.name,
+    this.args,
+    this.argsText,
+    this.result,
+    this.resultText,
+    this.summary,
+    this.status = 'generating',
+    this.durationS,
+    this.imagePath,
+  });
+
+  final String toolId;
+  final String name;
+  /// 参数（Map 或 JSON 字符串）
+  final dynamic args;
+  /// 参数的文本展现（优先 argsText，其次把 args 序列化）
+  final String? argsText;
+  /// 工具返回的原始结果
+  final dynamic result;
+  /// 结果的文本展现
+  final String? resultText;
+  /// 结果摘要（tool.complete 的 summary）
+  final String? summary;
+  /// 'generating' | 'running' | 'complete' | 'error'
+  final String status;
+  /// 耗时（秒）
+  final double? durationS;
+  /// 工具产生或查看的本地图片路径
+  final String? imagePath;
+
+  ToolCall copyWith({
+    String? toolId,
+    String? name,
+    dynamic args,
+    String? argsText,
+    dynamic result,
+    String? resultText,
+    String? summary,
+    String? status,
+    double? durationS,
+    String? imagePath,
+  }) {
+    return ToolCall(
+      toolId: toolId ?? this.toolId,
+      name: name ?? this.name,
+      args: args ?? this.args,
+      argsText: argsText ?? this.argsText,
+      result: result ?? this.result,
+      resultText: resultText ?? this.resultText,
+      summary: summary ?? this.summary,
+      status: status ?? this.status,
+      durationS: durationS ?? this.durationS,
+      imagePath: imagePath ?? this.imagePath,
+    );
+  }
+
+  /// 把 args / result 格式化为可读文本。
+  String? _fmt(dynamic value) {
+    if (value == null) return null;
+    if (value is String) return value;
+    try {
+      return const JsonEncoder.withIndent('  ').convert(value);
+    } catch (_) {
+      return value.toString();
+    }
+  }
+
+  String get argsDisplay => argsText ?? _fmt(args) ?? '';
+  String get resultDisplay => resultText ?? _fmt(result) ?? '';
+}
+
+/// 状态条胶囊：图标 + 短文本，紧凑内距保证一行五项放得下。
+class _StatPill extends StatelessWidget {
+  const _StatPill({
+    required this.color,
+    required this.icon,
+    required this.iconSize,
+    required this.text,
+    this.tooltip,
+  });
+
+  final Color color;
+  final IconData icon;
+  final double iconSize;
+  final String text;
+  final String? tooltip;
+
+  @override
+  Widget build(BuildContext context) {
+    final pill = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withAlpha(26),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withAlpha(90)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: iconSize, color: color),
+          const SizedBox(width: 3),
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: 10.5,
+              color: color,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
+    if (tooltip == null) return pill;
+    return Tooltip(message: tooltip!, child: pill);
+  }
 }
 
 class ChatScreen extends ConsumerStatefulWidget {
@@ -25,16 +190,40 @@ class ChatScreen extends ConsumerStatefulWidget {
 class _ChatScreenState extends ConsumerState<ChatScreen>
     with SingleTickerProviderStateMixin {
   static const _streamMethods = <String>{
+    'message.start',
     'message.delta',
     'message.complete',
+    'message.interim',
     'agent.text_delta',
     'message.update',
+    'reasoning.delta',
+    'reasoning.available',
+    'thinking.delta',
+    'tool.start',
+    'tool.complete',
+    'tool.progress',
+    // 中途用量 tick：tokens_per_s / context_tokens / cache_read_tokens
+    'session.usage',
   };
 
   final _inputController = TextEditingController();
+  /// 输入框焦点：拦截物理键盘上/下箭头翻历史。
+  final _inputFocus = FocusNode();
   final List<ChatMessage> _messages = <ChatMessage>[];
   final _scrollController = ScrollController();
   late final AnimationController _marqueeController;
+
+  /// 输入历史：发送过的消息，最新在前（index 0 = 最近一条），与最近一条相同不重复记录。
+  final List<String> _inputHistory = <String>[];
+  /// 当前历史浏览位置：-1 = 未在历史中（正常输入/草稿），0 = 最近一条，1 = 上一条…
+  int _historyPos = -1;
+  /// 进入历史前的草稿，翻回最新（_historyPos 归 -1）时恢复。
+  String _draft = '';
+
+  /// 哪个 reasoning 消息已展开（按消息索引）
+  final Set<int> _reasoningExpanded = <int>{};
+  /// 哪个 tool 的参数/结果已展开（按 toolId 或 toolId_result）
+  final Set<String> _toolArgsExpanded = <String>{};
 
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
   String? _error;
@@ -55,6 +244,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 当前模型名（来自 resume info.model）
   String _currentModel = 'group/probe2';
 
+  /// 缓存命中率（%）：实时来自 session.usage，初始来自 REST 行累计值
+  double? _cacheHitPct;
+  /// 每秒输出 token 数（最近一次调用）
+  double? _tokensPerSec;
+  /// 上下文水位：已用 / 总量
+  int? _contextTokens;
+  int? _contextLength;
+
   @override
   void initState() {
     super.initState();
@@ -62,6 +259,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       vsync: this,
       duration: const Duration(seconds: 12),
     )..repeat(reverse: true, period: const Duration(seconds: 16));
+    // 物理键盘上/下箭头在输入框内翻历史（终端行为）；其余按键交给 TextField。
+    _inputFocus.onKeyEvent = (node, event) {
+      if (event is! KeyDownEvent) return KeyEventResult.ignored;
+      if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+        _historyUp();
+        return KeyEventResult.handled;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+        _historyDown();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    };
     _listenEvents();
     _scrollController.addListener(_onScroll);
     Future.microtask(_resume);
@@ -83,18 +293,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _marqueeController.dispose();
     _eventSubscription?.cancel();
     _inputController.dispose();
+    _inputFocus.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
-    final max = _scrollController.position.maxScrollExtent;
     final pixels = _scrollController.position.pixels;
-    final atBottom = max <= 0 || max - pixels <= 100;
+    // reverse 列表：pixels == 0 即最底部；向上滚动 pixels 增大。
+    final atBottom = pixels <= 100;
     if (atBottom) {
       _userScrolledUp = false;
-    } else if (max - pixels > 100) {
+    } else {
       _userScrolledUp = true;
     }
     setState(() {});
@@ -186,7 +397,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   void _scrollToBottomAndReset() {
     if (_scrollController.hasClients) {
       _scrollController.animateTo(
-        _scrollController.position.maxScrollExtent,
+        0,
         duration: const Duration(milliseconds: 300),
         curve: Curves.easeOut,
       );
@@ -224,11 +435,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       return const Center(child: Text('暂无消息，发送一条消息开始对话'));
     }
 
+    // reverse 列表：index 0 固定在视口底部，进入会话天然就在最新消息处，
+    // 新消息/流式追加也自动贴底 —— 无需依赖任何 scroll 计算时序。
     return ListView.builder(
       controller: _scrollController,
       padding: const EdgeInsets.symmetric(vertical: 8),
+      reverse: true,
       itemCount: _messages.length,
-      itemBuilder: (context, index) => _buildMessage(_messages[index], index),
+      itemBuilder: (context, index) =>
+          _buildMessage(_messages[_messages.length - 1 - index], _messages.length - 1 - index),
     );
   }
 
@@ -252,6 +467,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // 角色标签
                 Text(
                   message.role.toUpperCase(),
                   style: TextStyle(
@@ -259,18 +475,394 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  message.text.isEmpty && index == _streamingIndex
-                      ? '…'
-                      : message.text,
-                ),
+                const SizedBox(height: 6),
+                // 推理过程块
+                if (message.reasoning != null && message.reasoning!.isNotEmpty)
+                  _buildReasoningBlock(message, index),
+                // 普通文本气泡（优先 rendered，其次 text）
+                if (message.text.isNotEmpty ||
+                    (message.rendered != null && message.rendered!.isNotEmpty))
+                  _buildTextBlock(message, index),
+                // 工具调用块
+                for (final tc in message.toolCalls)
+                  _buildToolCallBlock(message, tc, index),
               ],
             ),
           ),
         ),
       ),
     );
+  }
+
+  /// 推理过程块：灰色背景，可折叠（点击标题展开/收起），标题"思考过程"。
+  Widget _buildReasoningBlock(ChatMessage message, int index) {
+    final expanded = _reasoningExpanded.contains(index);
+    final reasoning = message.reasoning!;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () {
+            setState(() {
+              if (expanded) {
+                _reasoningExpanded.remove(index);
+              } else {
+                _reasoningExpanded.add(index);
+              }
+            });
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade100,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade300),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 16,
+                  color: Colors.grey.shade600,
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  '思考过程',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.black87,
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  message.isStreaming ? '推理中…' : '${reasoning.length} 字',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Colors.grey.shade600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (expanded) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: SelectableText(
+              reasoning,
+              style: const TextStyle(
+                fontSize: 13,
+                height: 1.5,
+                color: Colors.black87,
+                fontFamily: 'monospace',
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 普通文本气泡：优先显示 rendered，其次 text；流式中显示光标。
+  Widget _buildTextBlock(ChatMessage message, int index) {
+    final displayText = message.rendered != null && message.rendered!.isNotEmpty
+        ? message.rendered!
+        : message.text;
+    final showCursor = message.isStreaming && displayText.isEmpty;
+
+    return Text(
+      showCursor ? '…' : displayText,
+      style: const TextStyle(
+        fontSize: 14,
+        height: 1.5,
+      ),
+    );
+  }
+
+  /// 工具调用块：显示工具名+图标、参数（可折叠）、状态、结果摘要/完整结果、耗时。
+  Widget _buildToolCallBlock(ChatMessage message, ToolCall tc, int index) {
+    final argsExpanded = _toolArgsExpanded.contains(tc.toolId);
+    final resultExpanded = _toolArgsExpanded.contains('${tc.toolId}_result');
+    final isComplete = tc.status == 'complete' || tc.status == 'error';
+    final statusColor = switch (tc.status) {
+      'complete' => Colors.green,
+      'error' => Colors.red,
+      'running' => Colors.orange,
+      _ => Colors.grey,
+    };
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: statusColor.withAlpha(26),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: statusColor.withAlpha(90)),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                _toolIcon(tc.name),
+                size: 18,
+                color: statusColor,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          tc.name,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: statusColor.withAlpha(120),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            _statusLabel(tc.status),
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: statusColor,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        if (tc.durationS != null)
+                          Container(
+                            margin: const EdgeInsets.only(left: 6),
+                            child: Text(
+                              '${tc.durationS!.toStringAsFixed(1)}s',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: Colors.grey.shade600,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (tc.argsText != null || tc.args != null) ...[
+                      const SizedBox(height: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () {
+                          setState(() {
+                            if (argsExpanded) {
+                              _toolArgsExpanded.remove(tc.toolId);
+                            } else {
+                              _toolArgsExpanded.add(tc.toolId);
+                            }
+                          });
+                        },
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              argsExpanded
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
+                              size: 14,
+                              color: Colors.grey.shade600,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '参数',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.grey.shade700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (argsExpanded && (tc.argsText != null || tc.args != null)) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: SelectableText(
+              tc.argsDisplay,
+              style: const TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: Colors.black87,
+                fontFamily: 'monospace',
+              ),
+            ),
+          ),
+        ],
+        if (isComplete && (tc.summary != null ||
+            tc.resultText != null ||
+            tc.result != null)) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.blue.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.blue.shade200),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (tc.summary != null && tc.summary!.isNotEmpty) ...[
+                  Text(
+                    '结果摘要',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: Colors.blue.shade700,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    tc.summary!,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.4,
+                      color: Colors.black87,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if ((tc.resultText != null && tc.resultText!.isNotEmpty) ||
+                    tc.result != null) ...[
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () {
+                      setState(() {
+                        if (resultExpanded) {
+                          _toolArgsExpanded.remove('${tc.toolId}_result');
+                        } else {
+                          _toolArgsExpanded.add('${tc.toolId}_result');
+                        }
+                      });
+                    },
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          resultExpanded
+                              ? Icons.expand_less
+                              : Icons.expand_more,
+                          size: 14,
+                          color: Colors.grey.shade600,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '完整结果',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Colors.grey.shade700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (resultExpanded) ...[
+                    const SizedBox(height: 8),
+                    SelectableText(
+                      tc.resultDisplay,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        height: 1.4,
+                        color: Colors.black87,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ],
+        if (tc.imagePath != null && tc.imagePath!.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.file(
+              File(tc.imagePath!),
+              width: 200,
+              height: 120,
+              fit: BoxFit.cover,
+              errorBuilder: (context, error, stackTrace) =>
+                  Text('图片加载失败: ${tc.imagePath}'),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  IconData _toolIcon(String name) {
+    final n = name.toLowerCase();
+    if (n.contains('file') || n.contains('read') || n.contains('write')) {
+      return Icons.description;
+    }
+    if (n.contains('shell') || n.contains('terminal') || n.contains('cmd')) {
+      return Icons.terminal;
+    }
+    if (n.contains('browser') || n.contains('web')) {
+      return Icons.web;
+    }
+    if (n.contains('image') || n.contains('photo')) {
+      return Icons.image;
+    }
+    if (n.contains('search') || n.contains('grep')) {
+      return Icons.search;
+    }
+    return Icons.build;
+  }
+
+  String _statusLabel(String status) {
+    switch (status) {
+      case 'generating':
+        return '生成中';
+      case 'running':
+        return '运行中';
+      case 'complete':
+        return '已完成';
+      case 'error':
+        return '出错';
+      default:
+        return status;
+    }
   }
 
   /// 当前可用模型列表（来自 config.yaml providers.magpie.models）。
@@ -293,28 +885,75 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 模型与网络状态平铺一行：模型占剩余宽度（长名省略号），状态固定靠右。
+            // 状态条一行五项：模型 | 网络时延 | 缓存命中 | token/s | 上下文水位。
+            // 模型 chip 占剩余宽度（长名省略号），四枚统计胶囊固定宽度紧凑排列。
             Row(
               children: [
                 Flexible(child: _buildModelChip()),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 _buildNetChip(),
+                const SizedBox(width: 4),
+                _buildHitPill(),
+                const SizedBox(width: 4),
+                _buildTpsPill(),
+                const SizedBox(width: 4),
+                _buildContextPill(),
               ],
             ),
             const SizedBox(height: 6),
             Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
               children: [
+                // 历史翻页按钮：与键盘上/下箭头等价，触屏可点。
+                SizedBox(
+                  width: 34,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        height: 30,
+                        child: IconButton(
+                          icon: const Icon(Icons.keyboard_arrow_up, size: 20),
+                          tooltip: '上一条历史 (↑)',
+                          padding: EdgeInsets.zero,
+                          onPressed:
+                              _inputHistory.isEmpty ? null : _historyUp,
+                        ),
+                      ),
+                      SizedBox(
+                        height: 30,
+                        child: IconButton(
+                          icon: const Icon(Icons.keyboard_arrow_down, size: 20),
+                          tooltip: '下一条历史 (↓)',
+                          padding: EdgeInsets.zero,
+                          onPressed:
+                              _historyPos < 0 ? null : _historyDown,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 4),
                 Expanded(
                   child: TextField(
                     controller: _inputController,
+                    focusNode: _inputFocus,
                     enabled: !_sending,
+                    maxLines: null,
+                    minLines: 1,
                     decoration: const InputDecoration(
-                      hintText: '输入消息…',
+                      hintText: '输入消息…（↑/↓ 翻历史）',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _send(),
+                    // 用户手动编辑时退出历史浏览态，保留当前文本为草稿。
+                    onChanged: (_) {
+                      if (_historyPos >= 0) {
+                        _historyPos = -1;
+                      }
+                    },
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -331,17 +970,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// 一行五项空间紧张：模型只显示末段（group/probe2 → probe2），完整名见 tooltip。
+  String get _displayModel {
+    final model = _currentModel;
+    final slash = model.lastIndexOf('/');
+    if (slash >= 0 && slash < model.length - 1) return model.substring(slash + 1);
+    return model;
+  }
+
   Widget _buildModelChip() {
     return ActionChip(
-      avatar: const Icon(Icons.memory, size: 16),
+      avatar: const Icon(Icons.memory, size: 15),
       label: Text(
-        _currentModel,
-        style: const TextStyle(fontSize: 12),
+        _displayModel,
+        style: const TextStyle(fontSize: 11.5),
         overflow: TextOverflow.ellipsis,
         maxLines: 1,
       ),
       visualDensity: VisualDensity.compact,
-      tooltip: '切换模型',
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      tooltip: '当前模型：$_currentModel（点击切换）',
       onPressed: _showModelPicker,
     );
   }
@@ -361,29 +1010,76 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         : manager.isReconnecting
             ? '重连中'
             : '离线';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-      decoration: BoxDecoration(
-        color: color.withAlpha(26),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withAlpha(90)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.circle, size: 8, color: color),
-          const SizedBox(width: 6),
-          Text(
-            text,
-            style: TextStyle(
-              fontSize: 12,
-              color: color,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ],
-      ),
+    return _StatPill(
+      color: color,
+      icon: Icons.circle,
+      iconSize: 8,
+      text: text,
     );
+  }
+
+  /// 缓存命中率胶囊（session.usage 实时 / REST 行累计兜底）。
+  Widget _buildHitPill() {
+    final hit = _cacheHitPct;
+    final color = hit == null
+        ? Colors.grey
+        : hit >= 50
+            ? Colors.green
+            : hit >= 20
+                ? Colors.orange
+                : Colors.red;
+    return _StatPill(
+      color: color,
+      icon: Icons.bolt,
+      iconSize: 10,
+      text: hit == null ? '--' : '${hit.round()}%',
+      tooltip: '缓存命中率（最近一次调用）',
+    );
+  }
+
+  /// 每秒输出 token 数胶囊。
+  Widget _buildTpsPill() {
+    final tps = _tokensPerSec;
+    return _StatPill(
+      color: tps == null ? Colors.grey : Theme.of(context).colorScheme.primary,
+      icon: Icons.speed,
+      iconSize: 10,
+      text: tps == null
+          ? '--'
+          : '${tps < 10 ? tps.toStringAsFixed(1) : tps.round()} t/s',
+      tooltip: '生成速度（token/秒）',
+    );
+  }
+
+  /// 上下文水位胶囊：已用/总量，颜色随水位升高。
+  Widget _buildContextPill() {
+    final used = _contextTokens;
+    final total = _contextLength;
+    double? pct;
+    if (used != null && total != null && total > 0) pct = used / total * 100;
+    final color = pct == null
+        ? Colors.grey
+        : pct >= 80
+            ? Colors.red
+            : pct >= 50
+                ? Colors.orange
+                : Colors.green;
+    final tooltip = (used != null && total != null)
+        ? '上下文水位 ${_fmtK(used)} / ${_fmtK(total)} tokens'
+        : '上下文水位';
+    return _StatPill(
+      color: color,
+      icon: Icons.water_drop,
+      iconSize: 10,
+      text: pct == null ? '--' : '${pct.round()}%',
+      tooltip: tooltip,
+    );
+  }
+
+  static String _fmtK(int tokens) {
+    if (tokens >= 1000000) return '${(tokens / 1000000).toStringAsFixed(1)}M';
+    if (tokens >= 1000) return '${(tokens / 1000).toStringAsFixed(1)}k';
+    return '$tokens';
   }
 
   Future<void> _showModelPicker() async {
@@ -484,6 +1180,34 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     final payload = _asMap(params['payload']);
 
+    if (eventType == 'session.usage') {
+      _applyUsage(payload);
+      return;
+    }
+
+    if (eventType == 'message.start') {
+      // 新一轮流式开始：创建 assistant 占位消息（若当前已有流式占位则复用）
+      if (!mounted) return;
+      setState(() {
+        if (_streamingIndex != null &&
+            _streamingIndex! < _messages.length &&
+            _messages[_streamingIndex!].role == 'assistant' &&
+            _messages[_streamingIndex!].isStreaming &&
+            _messages[_streamingIndex!].text.isEmpty) {
+          // 复用已有空占位
+        } else {
+          _messages.add(const ChatMessage(
+            role: 'assistant',
+            text: '',
+            isStreaming: true,
+          ));
+          _streamingIndex = _messages.length - 1;
+        }
+      });
+      _scrollToBottom();
+      return;
+    }
+
     if (eventType == 'message.delta') {
       // 流式增量文本
       final delta = _extractDelta(payload);
@@ -494,9 +1218,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         final index = _streamingIndex;
         if (index != null && index < _messages.length) {
           final current = _messages[index];
-          _messages[index] = ChatMessage(
-            role: current.role,
+          final rendered = payload['rendered'];
+          _messages[index] = current.copyWith(
             text: current.text + delta,
+            rendered: rendered is String ? rendered : current.rendered,
+            isStreaming: true,
           );
         } else {
           _messages.add(ChatMessage(role: 'assistant', text: delta));
@@ -504,18 +1230,175 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }
       });
       _scrollToBottom();
-    } else if (eventType == 'message.complete') {
-      // 消息完成，替换流式内容为完整文本
-      final completeText = _extractText(payload);
-      if (completeText == null) return;
+    } else if (eventType == 'reasoning.delta' ||
+        eventType == 'thinking.delta') {
+      // 推理/思考增量：追加到当前流式消息的 reasoning
+      final delta = _extractDelta(payload);
+      if (delta == null || delta.isEmpty) return;
 
       if (!mounted) return;
       setState(() {
         final index = _streamingIndex;
         if (index != null && index < _messages.length) {
-          _messages[index] = ChatMessage(role: 'assistant', text: completeText);
+          final current = _messages[index];
+          _messages[index] = current.copyWith(
+            reasoning: (current.reasoning ?? '') + delta,
+            isStreaming: true,
+          );
         } else {
-          _messages.add(ChatMessage(role: 'assistant', text: completeText));
+          _messages.add(ChatMessage(
+            role: 'assistant',
+            text: '',
+            reasoning: delta,
+            isStreaming: true,
+          ));
+          _streamingIndex = _messages.length - 1;
+        }
+      });
+      _scrollToBottom();
+    } else if (eventType == 'reasoning.available') {
+      // 非流式提供商的完成推理块
+      final text = _extractDelta(payload);
+      if (text == null) return;
+
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        if (index != null && index < _messages.length) {
+          final current = _messages[index];
+          _messages[index] = current.copyWith(
+            reasoning: text,
+            isStreaming: false,
+          );
+        } else {
+          _messages.add(ChatMessage(
+            role: 'assistant',
+            text: '',
+            reasoning: text,
+          ));
+          _streamingIndex = _messages.length - 1;
+        }
+      });
+      _scrollToBottom();
+    } else if (eventType == 'tool.start') {
+      // 工具调用开始：在当前消息添加 ToolCall
+      final toolId = payload['tool_id']?.toString();
+      final name = payload['name']?.toString() ?? '';
+      if (toolId == null || toolId.isEmpty) return;
+
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        ChatMessage current;
+        if (index != null && index < _messages.length) {
+          current = _messages[index];
+        } else {
+          current = const ChatMessage(role: 'assistant', text: '', isStreaming: true);
+          _messages.add(current);
+          _streamingIndex = _messages.length - 1;
+        }
+        final toolCall = ToolCall(
+          toolId: toolId,
+          name: name,
+          args: payload['args'],
+          argsText: payload['args_text']?.toString(),
+          status: 'running',
+        );
+        final existing = current.toolCalls.indexWhere((t) => t.toolId == toolId);
+        final updated = List<ToolCall>.from(current.toolCalls);
+        if (existing >= 0) {
+          updated[existing] = toolCall;
+        } else {
+          updated.add(toolCall);
+        }
+        _messages[_streamingIndex!] = current.copyWith(toolCalls: updated, isStreaming: true);
+      });
+      _scrollToBottom();
+    } else if (eventType == 'tool.progress') {
+      // 工具进度：更新对应 toolId 的进度信息
+      final toolId = payload['tool_id']?.toString();
+      if (toolId == null || toolId.isEmpty) return;
+
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        if (index == null || index >= _messages.length) return;
+        final current = _messages[index];
+        final toolIndex = current.toolCalls.indexWhere((t) => t.toolId == toolId);
+        if (toolIndex < 0) return;
+        final tc = current.toolCalls[toolIndex];
+        final updated = List<ToolCall>.from(current.toolCalls);
+        updated[toolIndex] = tc.copyWith(
+          status: 'running',
+          args: payload['args'] ?? tc.args,
+        );
+        _messages[index] = current.copyWith(toolCalls: updated);
+      });
+    } else if (eventType == 'tool.complete') {
+      // 工具调用完成：更新对应 toolCall
+      final toolId = payload['tool_id']?.toString();
+      if (toolId == null || toolId.isEmpty) return;
+
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        if (index == null || index >= _messages.length) return;
+        final current = _messages[index];
+        final toolIndex = current.toolCalls.indexWhere((t) => t.toolId == toolId);
+        if (toolIndex < 0) return;
+        final tc = current.toolCalls[toolIndex];
+        final updated = List<ToolCall>.from(current.toolCalls);
+        final status = (payload['status']?.toString() ?? 'complete');
+        updated[toolIndex] = tc.copyWith(
+          status: status,
+          result: payload['result'],
+          summary: payload['summary']?.toString(),
+          resultText: payload['result_text']?.toString(),
+          durationS: _toDouble(payload['duration_s']),
+          imagePath: payload['image_path']?.toString(),
+        );
+        _messages[index] = current.copyWith(toolCalls: updated);
+      });
+    } else if (eventType == 'message.interim') {
+      // 独立的 interim 消息块（role='assistant'，标记为 interim）
+      final text = _stringFrom(payload['text']);
+      if (text == null || text.isEmpty) return;
+
+      if (!mounted) return;
+      setState(() {
+        _messages.add(ChatMessage(
+          role: 'assistant',
+          text: text,
+          isStreaming: false,
+        ));
+        _streamingIndex = null;
+      });
+      _scrollToBottom();
+    } else if (eventType == 'message.complete') {
+      // 消息完成：最终化当前流式消息
+      final completeText = _extractText(payload);
+      final reasoning = payload['reasoning']?.toString();
+      final status = payload['status']?.toString();
+
+      if (!mounted) return;
+      setState(() {
+        final index = _streamingIndex;
+        if (index != null && index < _messages.length) {
+          final current = _messages[index];
+          _messages[index] = current.copyWith(
+            text: completeText ?? current.text,
+            reasoning: reasoning ?? current.reasoning,
+            isStreaming: false,
+            status: status,
+          );
+        } else {
+          _messages.add(ChatMessage(
+            role: 'assistant',
+            text: completeText ?? '',
+            reasoning: reasoning,
+            isStreaming: false,
+            status: status,
+          ));
         }
         _streamingIndex = null;
       });
@@ -523,16 +1406,74 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
+  /// session.usage 事件：tokens_per_s / context_tokens / cache_read_tokens 等。
+  /// 字段可能平铺在 payload，也可能嵌在 payload.usage（状态栏视图）里。
+  void _applyUsage(Map<String, dynamic> payload) {
+    final u = _asMap(payload['usage']);
+    dynamic pick(String key) => payload[key] ?? u[key];
+
+    final tps = _toDouble(pick('tokens_per_s'));
+    final ctxTokens = _toInt(pick('context_tokens'));
+    final ctxLen = _toInt(pick('context_length'));
+    final cacheRead = _toInt(pick('cache_read_tokens'));
+    final promptTok =
+        _toInt(pick('last_prompt_tokens')) ?? _toInt(pick('prompt_tokens'));
+
+    double? hit;
+    if (cacheRead != null && promptTok != null && promptTok > 0) {
+      hit = (cacheRead / promptTok) * 100;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      if (tps != null && tps > 0) _tokensPerSec = tps;
+      if (ctxTokens != null) _contextTokens = ctxTokens;
+      if (ctxLen != null && ctxLen > 0) _contextLength = ctxLen;
+      if (hit != null) _cacheHitPct = hit;
+    });
+  }
+
+  /// 进入会话时的初始统计：REST 行的累计 cache_read/input tokens 得出命中率。
+  /// context/tps 无累计口径，等第一次 session.usage 事件到达后填充。
+  Future<void> _loadUsageMeta() async {
+    try {
+      final rows = await ref.read(connectionProvider).fetchSessionMeta();
+      final row = rows.where((r) => r['id'] == widget.sessionId).firstOrNull;
+      if (row == null) return;
+      final cacheRead = _toInt(row['cache_read_tokens']);
+      final input = _toInt(row['input_tokens']);
+      if (cacheRead != null && input != null && cacheRead + input > 0) {
+        if (!mounted) return;
+        setState(() =>
+            _cacheHitPct = (cacheRead / (cacheRead + input)) * 100);
+      }
+    } catch (_) {
+      // 统计是附加信息，拿不到就等 session.usage 事件，不打扰主流程。
+    }
+  }
+
+  static int? _toInt(dynamic value) {
+    if (value is int) return value;
+    if (value is double) return value.round();
+    if (value is String) return int.tryParse(value);
+    return null;
+  }
+
+  static double? _toDouble(dynamic value) {
+    if (value is double) return value;
+    if (value is int) return value.toDouble();
+    if (value is String) return double.tryParse(value);
+    return null;
+  }
+
   void _scrollToBottom({bool force = false}) {
     // 用户手动向上滚动后，停止对新增事件的自动滚动（历史加载/点击按钮时强制滚动）。
     if (_userScrolledUp && !force) return;
-    // 双重 postFrame：第一帧等 ListView 用新消息重建，第二帧拿到更新后的 maxScrollExtent。
+    // reverse 列表底部即 offset 0；postFrame 等 ListView 完成重建。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_scrollController.hasClients) return;
-        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-      });
+      if (!mounted || !_scrollController.hasClients) return;
+      if (_scrollController.position.pixels <= 0.5) return;
+      _scrollController.jumpTo(0);
     });
   }
 
@@ -571,10 +1512,47 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       });
       // 加载完历史消息后滚动到底部（强制，忽略用户滚动状态）
       _scrollToBottom(force: true);
+      // 初始统计（命中率等）异步补齐，不阻塞首屏
+      unawaited(_loadUsageMeta());
     } catch (e) {
       _setError('加载会话失败: $e');
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  /// 上一条历史：↑ / 顶部箭头。首次进入历史时把当前草稿暂存。
+  void _historyUp() {
+    if (_inputHistory.isEmpty) return;
+    if (_historyPos < 0) {
+      _draft = _inputController.text;
+      _historyPos = 0;
+    } else if (_historyPos < _inputHistory.length - 1) {
+      _historyPos++;
+    }
+    final text = _inputHistory[_historyPos];
+    _inputController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
+  /// 下一条历史：↓ / 底部箭头。越过最新一条后恢复进入历史前的草稿。
+  void _historyDown() {
+    if (_historyPos < 0) return;
+    if (_historyPos > 0) {
+      _historyPos--;
+      final text = _inputHistory[_historyPos];
+      _inputController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    } else {
+      _historyPos = -1;
+      _inputController.value = TextEditingValue(
+        text: _draft,
+        selection: TextSelection.collapsed(offset: _draft.length),
+      );
     }
   }
 
@@ -588,11 +1566,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       return;
     }
 
-    _inputController.clear();
+    // 历史记录：最新在前，与最近一条相同不重复追加。
+    if (_inputHistory.isEmpty || _inputHistory.first != text) {
+      _inputHistory.insert(0, text);
+    }
+    _historyPos = -1;
+    _draft = '';
+
+    // 已发送内容：保留在输入框并处于全选状态，直接输入即可覆盖重发；
+    // 按退格可清除后重新编辑，按 ↑/↓ 可翻历史。
+    _inputController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection(baseOffset: 0, extentOffset: text.length),
+    );
+
     setState(() {
       _messages.add(ChatMessage(role: 'user', text: text));
       // 先放一个空的助手消息，后续 delta 事件会持续追加到这里。
-      _messages.add(const ChatMessage(role: 'assistant', text: ''));
+      _messages.add(const ChatMessage(role: 'assistant', text: '', isStreaming: true));
       _streamingIndex = _messages.length - 1;
       _sending = true;
       _error = null;
