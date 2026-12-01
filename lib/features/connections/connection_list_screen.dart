@@ -407,7 +407,7 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
         actions: [
           if (connectionManager.isConnected)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+              padding: const EdgeInsets.only(left: 14, right: 16),
               child: Row(
                 children: [
                   Container(
@@ -756,14 +756,18 @@ class _OnlineBadge extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          if (serverVersion != null && serverVersion!.isNotEmpty)
+          // Hermes 服务端版本号：独立于时延，显示在时延左侧，未获取则为空
+          if (serverVersion != null && serverVersion!.isNotEmpty) ...[
             Text(
-              'v$serverVersion ',
+              'v$serverVersion',
               style: TextStyle(
                 fontSize: 11,
-                color: isOnline ? Colors.green.shade800 : Colors.grey.shade600,
+                color: isOnline ? Colors.green.shade700 : Colors.grey.shade500,
               ),
             ),
+            const SizedBox(width: 8),
+          ],
+          // 实时时延（独立胶囊，不与版本号合并）
           Text(
             isOnline
                 ? (latencyMs != null ? '${latencyMs}ms' : '在线')

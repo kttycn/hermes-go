@@ -1075,10 +1075,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     enabled: !_sending,
                     maxLines: 5,
                     minLines: 1,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       hintText: '输入消息…（↑/↓ 翻历史）',
                       border: OutlineInputBorder(),
                       isDense: true,
+                      // 文本非空时显示一键清除按钮，点击即空
+                      suffixIcon: _inputController.text.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.clear, size: 20),
+                              tooltip: '清空',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(),
+                              onPressed: () {
+                                _inputController.clear();
+                                _inputFocus.requestFocus();
+                                unawaited(_saveDraft(''));
+                                if (_historyPos >= 0) _historyPos = -1;
+                              },
+                            )
+                          : null,
                     ),
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _send(),
@@ -1105,26 +1120,42 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 模型 chip：flexible 占剩余宽度（flex:4），长名省略号，完整名 tooltip，背景胶囊铺满。
+  /// 模型 chip：铺满 flex:4 槽位的最大宽度，背景胶囊贴边，长名省略号，完整名 tooltip，点击切换模型。
   Widget _buildModelChip() {
     return SizedBox(
       width: double.infinity,
-      child: ActionChip(
-        avatar: const Icon(Icons.memory, size: 15),
-        label: Tooltip(
-          message: _currentModel,
-          child: Text(
-            _currentModel,
-            style: const TextStyle(fontSize: 11.5),
-            overflow: TextOverflow.ellipsis,
-            maxLines: 1,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: _showModelPicker,
+        child: Container(
+          height: 28,
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: Theme.of(context).colorScheme.outlineVariant,
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Row(
+            children: [
+              const Icon(Icons.memory, size: 15),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Tooltip(
+                  message: '当前模型：$_currentModel（点击切换）',
+                  child: Text(
+                    _currentModel,
+                    style: const TextStyle(fontSize: 11.5),
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
           ),
         ),
-        visualDensity: VisualDensity.compact,
-        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        padding: const EdgeInsets.symmetric(horizontal: 6),
-        tooltip: '当前模型：$_currentModel（点击切换）',
-        onPressed: _showModelPicker,
       ),
     );
   }
@@ -1246,8 +1277,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   static String _fmtK(int tokens) {
-    if (tokens >= 1000000) return '${(tokens / 1000000).toStringAsFixed(1)}M';
-    if (tokens >= 1000) return '${(tokens / 1000).toStringAsFixed(1)}k';
+    if (tokens >= 1000000) return '${(tokens / 1000000).round()}M';
+    if (tokens >= 1000) return '${(tokens / 1000).round()}K';
     return '$tokens';
   }
 
@@ -1787,6 +1818,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _setError('发送失败: $e');
     } finally {
       if (mounted) setState(() => _sending = false);
+      // 发送后输入框置空，草稿已持久化清空。
+      _inputController.clear();
     }
   }
 
