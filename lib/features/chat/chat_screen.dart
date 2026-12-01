@@ -263,6 +263,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   int? _contextTokens;
   int? _contextLength;
 
+  /// 四项统计的本地缓存 key（连接+会话隔离），用于进入会话时先显示历史数据。
+  String? _usageCacheKey;
+
   @override
   void initState() {
     super.initState();
@@ -288,6 +291,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // 先确定连接 id 与缓存 key，再恢复缓存，最后异步拉取最新历史。
     _resolveConnectionId();
     _restoreDraft();
+    unawaited(_restoreUsageCache());
     Future.microtask(() async {
       await _restoreMsgCache();
       _resume();
@@ -324,6 +328,47 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final connectionId = '${config.host}:${config.port}';
     _msgCacheKey = 'hermes_go_msg_cache_${connectionId}_${widget.sessionId}';
     _draftCacheKey = 'hermes_go_draft_${connectionId}_${widget.sessionId}';
+    _usageCacheKey = 'hermes_go_usage_${connectionId}_${widget.sessionId}';
+  }
+
+  /// 恢复上次的统计值（上下文大小/水位/缓存命中率/token-sec），
+  /// 打开会话即显示历史数据，收到新的 session.usage 事件后再刷新。
+  Future<void> _restoreUsageCache() async {
+    if (_usageCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_usageCacheKey!);
+      if (raw == null) return;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _contextLength = _toInt(map['contextLength']) ?? _contextLength;
+        _contextTokens = _toInt(map['contextTokens']) ?? _contextTokens;
+        _tokensPerSec = _toDouble(map['tokensPerSec']) ?? _tokensPerSec;
+        _cacheHitPct = _toDouble(map['cacheHitPct']) ?? _cacheHitPct;
+      });
+    } catch (_) {
+      // 读取失败不影响主流程，等 session.usage 事件刷新。
+    }
+  }
+
+  /// 保存当前统计值，供下次进入会话时先显示历史数据。
+  Future<void> _writeUsageCache() async {
+    if (_usageCacheKey == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _usageCacheKey!,
+        jsonEncode({
+          'contextLength': _contextLength,
+          'contextTokens': _contextTokens,
+          'tokensPerSec': _tokensPerSec,
+          'cacheHitPct': _cacheHitPct,
+        }),
+      );
+    } catch (_) {
+      // 写入失败不影响主流程。
+    }
   }
 
   /// 从 shared_preferences 恢复会话消息缓存，先显示缓存内容（不为空白）。
@@ -1012,13 +1057,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // 状态栏：第一行模型 + 时延；第二行四项数据（上下文大小、水位、缓存命中率、token/sec）。
-            // 状态栏第一行：模型 chip（flex:4）与实时时延文本（flex:1）平铺整行。
-            Row(
-              children: [
-                Expanded(flex: 4, child: _buildModelChip()),
-                const SizedBox(width: 6),
-                Expanded(flex: 1, child: _buildLatencyText()),
-              ],
+            // 状态栏第一行：模型 chip 与实时时延胶囊平铺整行（时延宽度 = 第二行 token/sec 胶囊宽度）。
+            LayoutBuilder(
+              builder: (context, constraints) {
+                // 第二行四胶囊等分：可用宽度 = 行宽 - 3 个 4px 间距；每个胶囊宽度 = 该值 / 4。
+                final pillWidth = (constraints.maxWidth - 12) / 4;
+                return Row(
+                  children: [
+                    Expanded(child: _buildModelChip()),
+                    const SizedBox(width: 4),
+                    SizedBox(width: pillWidth, child: _buildLatencyPill()),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 4),
             // 第二行：四个信息（上下文大小 / 水位 / 缓存命中率 / token/sec），
@@ -1120,7 +1171,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 模型 chip：铺满 flex:4 槽位的最大宽度，背景胶囊贴边，长名省略号，完整名 tooltip，点击切换模型。
+  /// 模型 chip：与实时时延胶囊平铺整行，背景胶囊占满自身槽位，文字过长省略。
   Widget _buildModelChip() {
     return SizedBox(
       width: double.infinity,
@@ -1129,6 +1180,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         onTap: _showModelPicker,
         child: Container(
           height: 28,
+          width: double.infinity,
           decoration: BoxDecoration(
             color: Theme.of(context).colorScheme.surfaceContainerHighest,
             borderRadius: BorderRadius.circular(20),
@@ -1152,7 +1204,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   ),
                 ),
               ),
-              const SizedBox(width: 4),
             ],
           ),
         ),
@@ -1160,8 +1211,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 实时时延文本：状态灯 + 完整时延（如 12ms），flex:1 靠右显示且不省略，背景胶囊铺满。
-  Widget _buildLatencyText() {
+  /// 实时时延胶囊：格式与第二行数据胶囊一致（_StatPill），宽度与 token/sec 相同，内容上下左右居中。
+  Widget _buildLatencyPill() {
     final manager = ref.watch(connectionProvider);
     final latencyMs = ref.watch(connectionLatencyProvider);
     final connected = manager.isConnected;
@@ -1175,23 +1226,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         : manager.isReconnecting
             ? '重连中'
             : '离线';
-    return SizedBox(
-      width: double.infinity,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.circle, size: 8, color: color),
-          const SizedBox(width: 4),
-          Text(
-            text,
-            style: TextStyle(
-              fontSize: 11.5,
-              color: color,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ],
-      ),
+    return _StatPill(
+      color: color,
+      icon: Icons.circle,
+      iconSize: 8,
+      text: text,
+      tooltip: '实时时延',
     );
   }
 
@@ -1276,9 +1316,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// 上下文大小格式化：按 1024 进制规整为 1M / 512K / 200K 这样的短标签。
   static String _fmtK(int tokens) {
-    if (tokens >= 1000000) return '${(tokens / 1000000).round()}M';
-    if (tokens >= 1000) return '${(tokens / 1000).round()}K';
+    if (tokens >= 1048576) return '${(tokens / 1048576).round()}M';
+    if (tokens >= 1024) return '${(tokens / 1024).round()}K';
     return '$tokens';
   }
 
@@ -1647,6 +1688,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       if (_contextLength != null && _contextLength > 0) this._contextLength = _contextLength;
       if (_cacheHitPct != null) this._cacheHitPct = _cacheHitPct;
     });
+    // 保存统计值，下次进入会话先显示历史数据。
+    unawaited(_writeUsageCache());
   }
 
   /// 进入会话时的初始统计：REST 行的累计 cache_read/input tokens 得出命中率。

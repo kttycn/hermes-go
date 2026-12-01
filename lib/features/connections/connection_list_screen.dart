@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../core/app_info.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/models/saved_connection.dart';
 
@@ -387,23 +386,7 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        // 版本号紧跟标题，使用基线对齐，避免挤在右侧离标题太远。
-        title: Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.baseline,
-          textBaseline: TextBaseline.alphabetic,
-          children: [
-            const Text('Hermes go'),
-            const SizedBox(width: 6),
-            Text(
-              kAppVersion,
-              style: TextStyle(
-                fontSize: 11,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
+        title: const Text('Hermes go'),
         actions: [
           if (connectionManager.isConnected)
             Padding(
@@ -591,10 +574,21 @@ class _ConnectionCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
+                // 服务端 Hermes 版本号（独立文本，不在胶囊内）
+                if (serverVersion != null && serverVersion!.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Text(
+                      'v$serverVersion',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
                 _OnlineBadge(
                   isOnline: connection.isOnline,
                   latencyMs: connection.latencyMs,
-                  serverVersion: serverVersion,
                 ),
               ],
             ),
@@ -728,12 +722,10 @@ class _ConnectionCard extends StatelessWidget {
 class _OnlineBadge extends StatelessWidget {
   final bool isOnline;
   final int? latencyMs;
-  final String? serverVersion;
 
   const _OnlineBadge({
     required this.isOnline,
     this.latencyMs,
-    this.serverVersion,
   });
 
   @override
@@ -756,18 +748,6 @@ class _OnlineBadge extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          // Hermes 服务端版本号：独立于时延，显示在时延左侧，未获取则为空
-          if (serverVersion != null && serverVersion!.isNotEmpty) ...[
-            Text(
-              'v$serverVersion',
-              style: TextStyle(
-                fontSize: 11,
-                color: isOnline ? Colors.green.shade700 : Colors.grey.shade500,
-              ),
-            ),
-            const SizedBox(width: 8),
-          ],
-          // 实时时延（独立胶囊，不与版本号合并）
           Text(
             isOnline
                 ? (latencyMs != null ? '${latencyMs}ms' : '在线')

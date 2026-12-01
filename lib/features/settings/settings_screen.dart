@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_info.dart';
+
 /// 主题模式 Notifier：持久化到 shared_preferences，切换后立即全局生效。
 class ThemeModeNotifier extends StateNotifier<ThemeMode> {
   static const _key = 'app_theme_mode';
@@ -73,9 +75,9 @@ class SettingsScreen extends ConsumerWidget {
               },
             ),
             const Spacer(),
-            const Center(
-              child: Text('Version 1.0.0',
-                  style: TextStyle(fontSize: 12, color: Colors.grey)),
+            Center(
+              child: Text('Version $kAppVersion',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey)),
             ),
             const SizedBox(height: 16),
           ],
