@@ -125,6 +125,9 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
   Timer? _connectTimer;
   bool _connectCompleted = false;
 
+  /// 连接失败横幅文字：网络不通时在卡片内就地显示，2 秒后自动清空。
+  String? _connectFailText;
+
   @override
   void initState() {
     super.initState();
@@ -154,6 +157,8 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
     _connectingPort = port;
     _connectSecondsLeft = 12;
     _connectCompleted = false;
+    // 新一次连接尝试：清掉上一次的失败横幅，避免残留误读。
+    _connectFailText = null;
     setState(() {});
     _connectTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) {
@@ -166,14 +171,11 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
       if (_connectSecondsLeft <= 0) {
         timer.cancel();
         if (!_connectCompleted && mounted) {
-          // 先保存 host/port，避免清空后取到 null；清掉读秒 UI 再提示。
+          // 先保存 host/port，避免清空后取到 null；停掉读秒后在卡片内显示失败横幅。
           final host = _connectingHost ?? '';
           final port = _connectingPort ?? 0;
-          setState(() {
-            _connectingHost = null;
-            _connectingPort = null;
-          });
-          _showConnectionUnreachable(host, port);
+          _stopConnectingUI();
+          _showConnectFailBanner(host, port);
         }
       }
     });
@@ -191,83 +193,76 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
     }
   }
 
-  /// 读秒结束后仍不可达：显示明显提示，并给“编辑”入口。
-  void _showConnectionUnreachable(String host, int port) {
+  /// 显示 SnackBar 并强制 2 秒后关闭。
+  /// 带 action 的 SnackBar 在无障碍导航开启时（模拟器/部分 ROM）不会自动消失，
+  /// 故不依赖 duration，直接定时 hideCurrentSnackBar。
+  void _showSnack2s(SnackBar snack) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
+    final messenger = ScaffoldMessenger.of(context);
+    messenger
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
+      ..showSnackBar(snack);
+    Future.delayed(const Duration(seconds: 2), () {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    });
+  }
+
+  /// 连接失败横幅：在对应连接卡片内就地显示“尝试连接 host:port，网络不通”，
+  /// 2 秒后自动清空，不再弹 SnackBar 打断操作。
+  void _showConnectFailBanner(String host, int port) {
+    if (!mounted) return;
+    final text = '尝试连接 $host:$port，网络不通';
+    setState(() {
+      _connectFailText = text;
+    });
+    Future.delayed(const Duration(seconds: 2), () {
+      if (!mounted) return;
+      setState(() {
+        // 仅清空同一条横幅，避免误清期间新产生的提示。
+        if (_connectFailText == text) {
+          _connectFailText = null;
+        }
+      });
+    });
+  }
+
+  /// 登录失败后的分类错误提示，绝不展示 Dio 原始异常文本。
+  /// 网络不通已在连接卡片内用失败横幅提示，这里只处理其余登录错误。
+  void _showLoginError(String error) {
+    if (!mounted) return;
+    String content;
+    if (error == '用户名或密码错误') {
+      content = '用户名或密码错误';
+    } else if (error == '登录被拒绝（403）') {
+      content = '登录被拒绝（403）';
+    } else if (error.startsWith('服务器错误')) {
+      content = error;
+    } else {
+      content = error;
+    }
+    _showSnack2s(SnackBar(
         content: Row(
           children: [
-            const Icon(Icons.error_outline, color: Colors.white, size: 20),
+            Icon(
+              Icons.error_outline,
+              color: Theme.of(context).colorScheme.error,
+              size: 20,
+            ),
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                '连接不通：无法连接 $host:$port，请检查手机网络或 Tailscale 是否在线',
+                content,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
               ),
             ),
           ],
         ),
-        backgroundColor: Colors.red.shade700,
-        duration: const Duration(seconds: 6),
-        action: SnackBarAction(
-          label: '编辑',
-          onPressed: () {
-            // 从 provider 读取当前连接列表，找到匹配地址的连接跳转到编辑页。
-            final all = ref.read(savedConnectionsProvider);
-            final idx = all.indexWhere(
-              (c) => c.host == host && c.port == port,
-            );
-            if (idx >= 0) {
-              context.push('/connections/${all[idx].id}');
-            }
-          },
-        ),
-      ));
-  }
-
-  /// 登录失败后的分类错误提示，绝不展示 Dio 原始异常文本。
-  void _showLoginError(SavedConnection connection, String error) {
-    if (!mounted) return;
-    String content;
-    Duration duration;
-    bool showEdit = false;
-    if (error.startsWith('网络不通')) {
-      content =
-          '连接不通：无法连接 ${connection.host}:${connection.port}，请检查手机网络或 Tailscale 是否在线';
-      duration = const Duration(seconds: 6);
-      showEdit = true;
-    } else if (error == '用户名或密码错误') {
-      content = '用户名或密码错误';
-      duration = const Duration(seconds: 4);
-    } else if (error == '登录被拒绝（403）') {
-      content = '登录被拒绝（403）';
-      duration = const Duration(seconds: 4);
-    } else if (error.startsWith('服务器错误')) {
-      content = error;
-      duration = const Duration(seconds: 4);
-    } else {
-      content = error;
-      duration = const Duration(seconds: 4);
-    }
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: Row(
-          children: [
-            const Icon(Icons.error_outline, color: Colors.white, size: 20),
-            const SizedBox(width: 12),
-            Expanded(child: Text(content)),
-          ],
-        ),
-        backgroundColor: Colors.red.shade700,
-        duration: duration,
-        action: showEdit
-            ? SnackBarAction(
-                label: '编辑',
-                onPressed: () => context.push('/connections/${connection.id}'),
-              )
-            : null,
+        // 中性浮层底 + 红色图标，两类主题都不刺眼；2 秒自动消失。
+        backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+        duration: const Duration(seconds: 2),
       ));
   }
 
@@ -312,10 +307,21 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
     if (!mounted) return;
 
     if (success) {
+      // 连接成功：同时清空可能残留的失败横幅。
+      setState(() {
+        _connectFailText = null;
+      });
       ref.read(activeConnectionProvider.notifier).state = connection;
       context.go('/sessions');
     } else {
-      _showLoginError(connection, manager.lastError ?? '连接失败');
+      final error = manager.lastError ?? '连接失败';
+      if (error.startsWith('网络不通')) {
+        // 网络不通：停掉读秒，在卡片内就地显示失败横幅，2 秒后自动消失。
+        _stopConnectingUI();
+        _showConnectFailBanner(connection.host, connection.port);
+      } else {
+        _showLoginError(error);
+      }
     }
   }
 
@@ -326,15 +332,24 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Hermes Go'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: Text(
+        // 版本号紧跟标题，使用基线对齐，避免挤在右侧离标题太远。
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            const Text('Hermes go'),
+            const SizedBox(width: 6),
+            Text(
               '1.0.0',
-              style: const TextStyle(fontSize: 11, color: Colors.grey),
+              style: TextStyle(
+                fontSize: 11,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
             ),
-          ),
+          ],
+        ),
+        actions: [
           if (connectionManager.isConnected)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -375,6 +390,9 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
         onPressed: () => context.push('/connections/new'),
         icon: const Icon(Icons.add),
         label: const Text('新建连接'),
+        // FAB 改为主题主色，适配深/浅色主题。
+        backgroundColor: Theme.of(context).colorScheme.primary,
+        foregroundColor: Theme.of(context).colorScheme.onPrimary,
       ),
     );
   }
@@ -395,6 +413,11 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
             onPressed: () => context.push('/connections/new'),
             icon: const Icon(Icons.add),
             label: const Text('新建连接'),
+            // 空状态页的“新建连接”按钮改为主题主色，适配深/浅色主题。
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.primary,
+              foregroundColor: Theme.of(context).colorScheme.onPrimary,
+            ),
           ),
         ],
       ),
@@ -409,6 +432,11 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
         final connection = connections[index];
         final isConnecting =
             _connectingHost == connection.host && _connectingPort == connection.port;
+        // 失败横幅只属于刚才尝试的连接，按 host:port 匹配卡片，避免串到其他卡片。
+        final failText = _connectFailText ==
+                '尝试连接 ${connection.hostPort}，网络不通'
+            ? _connectFailText
+            : null;
         return _ConnectionCard(
           connection: connection,
           onLogin: () => _handleLogin(connection),
@@ -416,6 +444,7 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
           onDelete: () => _handleDelete(connection),
           isConnecting: isConnecting,
           secondsLeft: isConnecting ? _connectSecondsLeft : 0,
+          failText: failText,
         );
       },
     );
@@ -434,8 +463,10 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
+            // 删除确认按钮改为主题错误色，适配深/浅色主题。
             style: FilledButton.styleFrom(
-              backgroundColor: Colors.red,
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
             ),
             child: const Text('删除'),
           ),
@@ -458,6 +489,9 @@ class _ConnectionCard extends StatelessWidget {
   final bool isConnecting;
   final int secondsLeft;
 
+  /// 网络不通时的就地失败横幅文字（仅该连接卡片显示）。
+  final String? failText;
+
   const _ConnectionCard({
     required this.connection,
     required this.onLogin,
@@ -465,50 +499,60 @@ class _ConnectionCard extends StatelessWidget {
     required this.onDelete,
     this.isConnecting = false,
     this.secondsLeft = 0,
+    this.failText,
   });
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    // 地址与用户名合并为一行，压缩卡片高度。
+    final subtitle = connection.username.isEmpty
+        ? connection.hostPort
+        : '${connection.hostPort} · ${connection.username}';
     return Card(
-      margin: const EdgeInsets.only(bottom: 12),
+      // 卡片间距收紧，一屏可完整显示 3 个连接。
+      margin: const EdgeInsets.only(bottom: 6),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            // 名称与在线状态徽章同一行，不再单独占一行。
             Row(
               children: [
                 Expanded(
                   child: Text(
                     connection.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
                           fontWeight: FontWeight.bold,
                         ),
                   ),
                 ),
-                _OnlineBadge(isOnline: connection.isOnline, latencyMs: connection.latencyMs),
+                const SizedBox(width: 8),
+                _OnlineBadge(
+                  isOnline: connection.isOnline,
+                  latencyMs: connection.latencyMs,
+                ),
               ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              connection.hostPort,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: Colors.grey.shade600,
-                  ),
             ),
             const SizedBox(height: 4),
             Text(
-              connection.username,
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Colors.grey.shade500,
+                    fontSize: 12,
+                    color: colorScheme.onSurfaceVariant,
                   ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 6),
             // 连接中读秒：显示“尝试连接 host:port (N s)”，优先展示在按钮区域上方。
             if (isConnecting)
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
                   color: Colors.blue.shade50,
                   borderRadius: BorderRadius.circular(8),
@@ -517,8 +561,8 @@ class _ConnectionCard extends StatelessWidget {
                 child: Row(
                   children: [
                     const SizedBox(
-                      width: 16,
-                      height: 16,
+                      width: 14,
+                      height: 14,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
                     const SizedBox(width: 8),
@@ -526,7 +570,7 @@ class _ConnectionCard extends StatelessWidget {
                       child: Text(
                         '尝试连接 ${connection.host}:${connection.port} ($secondsLeft s)',
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 12,
                           fontWeight: FontWeight.w500,
                           color: Colors.blue,
                         ),
@@ -535,31 +579,81 @@ class _ConnectionCard extends StatelessWidget {
                   ],
                 ),
               )
-            // 连接失败后的明显提示（由登录失败后的 SnackBar 承担，此处不再重复）。
-            ,
-            const SizedBox(height: 12),
+            // 网络不通：复用同一横幅位置，柔和底色 + wifi_off 图标，不显示 spinner。
+            else if (failText != null)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: colorScheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: colorScheme.error.withAlpha(120),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.wifi_off,
+                      size: 14,
+                      color: colorScheme.error,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        failText!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: colorScheme.error,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 4),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
+                // 编辑按钮：主题主色前景
                 TextButton.icon(
                   onPressed: onEdit,
-                  icon: const Icon(Icons.edit, size: 18),
+                  icon: const Icon(Icons.edit, size: 16),
                   label: const Text('编辑'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: colorScheme.primary,
+                    visualDensity: VisualDensity.compact,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 4),
+                // 删除按钮：主题错误色（深色下柔和红），不再硬编码亮红
                 TextButton.icon(
                   onPressed: onDelete,
-                  icon: const Icon(Icons.delete, size: 18),
-                  style: TextButton.styleFrom(
-                    foregroundColor: Colors.red,
-                  ),
+                  icon: const Icon(Icons.delete, size: 16),
                   label: const Text('删除'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: colorScheme.error,
+                    visualDensity: VisualDensity.compact,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 4),
+                // 登录按钮：主题主色背景+前景，适配深/浅色
                 FilledButton.icon(
                   onPressed: onLogin,
-                  icon: const Icon(Icons.login, size: 18),
+                  icon: const Icon(Icons.login, size: 16),
                   label: const Text('登录'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: colorScheme.primary,
+                    foregroundColor: colorScheme.onPrimary,
+                    visualDensity: VisualDensity.compact,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  ),
                 ),
               ],
             ),
@@ -579,7 +673,7 @@ class _OnlineBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
         color: isOnline ? Colors.green.shade100 : Colors.grey.shade200,
         borderRadius: BorderRadius.circular(12),

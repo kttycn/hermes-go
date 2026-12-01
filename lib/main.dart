@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'core/connection/connection_manager.dart';
 import 'features/chat/chat_screen.dart';
 import 'features/connections/connection_edit_screen.dart';
 import 'features/connections/connection_list_screen.dart';
@@ -54,12 +55,14 @@ class HermesGoApp extends ConsumerWidget {
         ),
       ],
     );
-    // 深色/浅色两套风格：参照 magpie 状态控制台（深底 + 铜色强调；浅底 + 蓝色强调）。
+    // 深色/浅色两套风格：参照 magpie 状态控制台（中性深底 + 冷蓝强调；浅底 + 蓝色强调）。
+    // 深色 seed 必须用冷色：原铜橙 0xFFCD7F32 会让 primary 变成亮橙，
+    // 导致登录/新建/编辑按钮与深色底格格不入、置顶会话整块泛橙。
     final darkTheme = ThemeData(
       brightness: Brightness.dark,
       useMaterial3: true,
       colorScheme: ColorScheme.fromSeed(
-        seedColor: const Color(0xFFCD7F32),
+        seedColor: const Color(0xFF6E8FB8),
         brightness: Brightness.dark,
       ),
     );
@@ -72,12 +75,58 @@ class HermesGoApp extends ConsumerWidget {
       ),
     );
     return MaterialApp.router(
-      title: 'Hermes Go',
+      title: 'Hermes go',
       debugShowCheckedModeBanner: false,
       theme: lightTheme,
       darkTheme: darkTheme,
       themeMode: themeMode,
       routerConfig: router,
+      builder: (context, child) => _LifecycleObserver(child: child!),
     );
   }
+}
+
+/// 前后台生命周期观察者：后台启动 5 分钟延时断连，前台立即重连。
+/// 不依赖 Riverpod ConsumerState（避免 build 签名冲突），通过
+/// ProviderScope.containerOf 读取 connectionProvider。
+class _LifecycleObserver extends StatefulWidget {
+  final Widget child;
+  const _LifecycleObserver({required this.child});
+
+  @override
+  State<_LifecycleObserver> createState() => _LifecycleObserverState();
+}
+
+class _LifecycleObserverState extends State<_LifecycleObserver>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final conn = ProviderScope.containerOf(context).read(connectionProvider);
+    switch (state) {
+      case AppLifecycleState.resumed:
+        conn.onAppResumed();
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+        conn.onAppBackgrounded();
+        break;
+      default:
+        break;
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

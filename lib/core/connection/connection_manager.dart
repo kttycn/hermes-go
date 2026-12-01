@@ -33,6 +33,10 @@ class ConnectionManager extends ChangeNotifier {
   bool _disposed = false;
   int _reconnectAttempt = 0;
   Timer? _reconnectTimer;
+  /// App 退到后台后的延时断连计时器（5 分钟内保持连接）。
+  Timer? _bgDisconnectTimer;
+  /// 当前是否处于后台，计时器到期时据此确认仍应断连。
+  bool _appInBackground = false;
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
 
   String? lastError;
@@ -67,8 +71,54 @@ class ConnectionManager extends ChangeNotifier {
     _manualDisconnect = true;
     _cancelReconnect();
     _reconnectAttempt = 0;
+    // 手动断开同时取消后台断连计时，避免计时器再次触发无意义的断连。
+    _bgDisconnectTimer?.cancel();
+    _bgDisconnectTimer = null;
+    _appInBackground = false;
     rpc.disconnect();
     _setConnected(false);
+  }
+
+  /// App 进入后台：启动 5 分钟计时器；到期时若仍处于后台才主动断连。
+  /// 5 分钟内的短暂后台切换不会中断连接。
+  void onAppBackgrounded() {
+    if (_disposed) return;
+    _appInBackground = true;
+    _bgDisconnectTimer?.cancel();
+    _bgDisconnectTimer = Timer(const Duration(minutes: 5), () {
+      _bgDisconnectTimer = null;
+      // 回到前台后已由 onAppResumed 取消计时，这里直接忽略。
+      if (_disposed || !_appInBackground) return;
+      _manualDisconnect = true;
+      _cancelReconnect();
+      rpc.disconnect();
+      _setConnected(false);
+    });
+  }
+
+  /// App 回到前台：取消后台断连计时器；若已保存配置但未连接，
+  /// 清除手动断开标记并立即以退避重置的方式发起重连（不等待）。
+  void onAppResumed() {
+    if (_disposed) return;
+    _appInBackground = false;
+    _bgDisconnectTimer?.cancel();
+    _bgDisconnectTimer = null;
+    final config = _config;
+    if (config == null || _connected) return;
+    connectNow();
+  }
+
+  /// 立即重连：供 UI 或生命周期手动触发。
+  /// 若从未连接过（无配置），交给 connect()/编辑页处理。
+  void connectNow() {
+    if (_disposed) return;
+    final config = _config;
+    if (config == null || !config.isValid) return;
+    _manualDisconnect = false;
+    _cancelReconnect();
+    _reconnectAttempt = 0;
+    // fire-and-forget：不阻塞调用方，失败后由 _connectWithConfig 继续退避重试。
+    unawaited(_connectWithConfig(config, resetBackoff: true));
   }
 
   Future<Map<String, dynamic>> resumeSession(String sessionId) async {
@@ -226,6 +276,9 @@ class ConnectionManager extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _cancelReconnect();
+    // 取消后台延时断连计时器，避免 dispose 后仍触发断连逻辑。
+    _bgDisconnectTimer?.cancel();
+    _bgDisconnectTimer = null;
     _eventSubscription?.cancel();
     rpc.dispose();
     super.dispose();
@@ -288,6 +341,8 @@ class ConnectionManager extends ChangeNotifier {
       _config = config;
       if (resetBackoff) _reconnectAttempt = 0;
       lastError = null;
+      // 连接成功后确保不再残留重连计时器（清理可能的竞态）。
+      _cancelReconnect();
       _setConnected(true);
       return true;
     } catch (e) {

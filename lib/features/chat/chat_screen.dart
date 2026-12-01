@@ -158,20 +158,22 @@ class _StatPill extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: color.withAlpha(90)),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: iconSize, color: color),
-          const SizedBox(width: 3),
-          Text(
-            text,
-            style: TextStyle(
-              fontSize: 10.5,
-              color: color,
-              fontWeight: FontWeight.w500,
+      child: Center(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: iconSize, color: color),
+            const SizedBox(width: 3),
+            Text(
+              text,
+              style: TextStyle(
+                fontSize: 10.5,
+                color: color,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
     if (tooltip == null) return pill;
@@ -579,12 +581,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.82,
+          // 接近满宽：屏幕宽 - 16，让每行能容纳更多文字。
+          maxWidth: MediaQuery.of(context).size.width - 16,
         ),
         child: Card(
           color: isUser ? scheme.primaryContainer : Theme.of(context).cardColor,
           elevation: 0,
-          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Column(
@@ -703,7 +706,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         : message.text;
     final showCursor = message.isStreaming && displayText.isEmpty;
 
-    return Text(
+    return SelectableText(
       showCursor ? '…' : displayText,
       style: const TextStyle(
         fontSize: 14,
@@ -1012,22 +1015,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             // 第一行：模型 chip 占剩余宽度（长名省略号），实时时延尽可能向右靠。
             Row(
               children: [
-                Flexible(child: _buildModelChip()),
-                const SizedBox(width: 6),
-                _buildNetChip(),
+                Expanded(child: _buildModelChip()),
+                const SizedBox(width: 8),
+                _buildLatencyText(),
               ],
             ),
             const SizedBox(height: 4),
-            // 第二行：四个轻量胶囊（上下文大小 / 上下文水位 / 缓存命中率 / token/sec），平铺排列。
+            // 第二行：四个信息（上下文大小 / 水位 / 缓存命中率 / token/sec），
+            // 各自 Expanded 等分整行宽度，胶囊内容居中，4px 小间隔。
             Row(
               children: [
-                _buildContextSizePill(),
+                Expanded(child: _buildContextSizePill()),
                 const SizedBox(width: 4),
-                _buildContextPill(),
+                Expanded(child: _buildContextPill()),
                 const SizedBox(width: 4),
-                _buildHitPill(),
+                Expanded(child: _buildHitPill()),
                 const SizedBox(width: 4),
-                _buildTpsPill(),
+                Expanded(child: _buildTpsPill()),
               ],
             ),
             const SizedBox(height: 6),
@@ -1119,8 +1123,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 网络状态胶囊：状态灯 + 实时时延，与模型 chip 同高平铺。
-  Widget _buildNetChip() {
+  /// 实时时延文本：状态灯 + 完整时延（如 12ms），靠右显示且不省略。
+  Widget _buildLatencyText() {
     final manager = ref.watch(connectionProvider);
     final latencyMs = ref.watch(connectionLatencyProvider);
     final connected = manager.isConnected;
@@ -1134,11 +1138,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         : manager.isReconnecting
             ? '重连中'
             : '离线';
-    return _StatPill(
-      color: color,
-      icon: Icons.circle,
-      iconSize: 8,
-      text: text,
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.circle, size: 8, color: color),
+        const SizedBox(width: 4),
+        Text(
+          text,
+          maxLines: 1,
+          softWrap: false,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: color,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ],
     );
   }
 

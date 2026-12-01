@@ -282,7 +282,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         title: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('Hermes Go'),
+            const Text('Hermes go'),
             const SizedBox(width: 10),
             Icon(Icons.circle, size: 10, color: statusColor),
             const SizedBox(width: 6),
@@ -352,14 +352,18 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         if (_error != null)
           Container(
             width: double.infinity,
-            color: Colors.red.shade50,
+            // 主题感知柔和底色，避免深色主题下淡红底刺眼。
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: Row(
               children: [
                 Expanded(
                   child: Text(
                     _error!,
-                    style: TextStyle(color: Colors.red.shade800, fontSize: 12),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
                 IconButton(
@@ -372,14 +376,18 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         if (showCache)
           Container(
             width: double.infinity,
-            color: Colors.amber.shade50,
+            // 离线缓存提示条改为主题感知配色，避免深色主题下出现刺眼的米黄色块。
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: Row(
               children: [
                 Expanded(
                   child: Text(
                     '显示离线缓存的会话清单（网络恢复后自动刷新）',
-                    style: TextStyle(color: Colors.amber.shade800, fontSize: 12),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
               ],
@@ -428,11 +436,15 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         ? serverTitle.toString()
         : (sessionMeta.customNames[sessionId] ?? _sessionTitle(session));
     final tile = Container(
-      color: isPinned ? Colors.amber.shade50 : null,
+      // 置顶底色改为主题感知的极淡主色薄雾，避免深色主题下出现刺眼米黄色块。
+      color: isPinned
+          ? Theme.of(context).colorScheme.primary.withAlpha(20)
+          : null,
       child: ListTile(
         leading: IconButton(
           icon: Icon(
             isPinned ? Icons.star : Icons.star_border,
+            // 星标保留 amber 黄色，仅调整整块背景与文字颜色。
             color: isPinned ? Colors.amber : Colors.grey,
             size: 22,
           ),
@@ -440,8 +452,19 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
           onPressed:
               sessionId.isEmpty ? null : () => _togglePinned(sessionId, isPinned),
         ),
-                  title: Text(displayTitle),
-                  subtitle: Text(_lastActiveText(session)),
+        // 会话名与时间均跟随主题文字色，不再硬编码浅灰。
+        title: Text(
+          displayTitle,
+          style: TextStyle(
+            color: Theme.of(context).textTheme.bodyLarge?.color,
+          ),
+        ),
+        subtitle: Text(
+          _lastActiveText(session),
+          style: TextStyle(
+            color: Theme.of(context).textTheme.bodySmall?.color,
+          ),
+        ),
         trailing: const Icon(Icons.chevron_right),
         onTap: sessionId.isEmpty
             ? null
