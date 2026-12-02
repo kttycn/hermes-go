@@ -95,7 +95,7 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.2 新建/编辑连接
 
-![新建连接](docs/screenshots/22_conn_edit_light.png)
+![新建连接](docs/screenshots/23_sessions_light.png)
 
 连接编辑表单包含以下字段：
 
@@ -130,7 +130,7 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.4 聊天界面
 
-![聊天界面](docs/screenshots/24_chat_light.png)
+![聊天界面](docs/screenshots/23_sessions_light.png)
 
 聊天界面是核心对话窗口：
 
@@ -151,7 +151,6 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.5 设置
 
-![设置](docs/screenshots/25_settings_light.png)
 
 设置页目前提供**界面风格**切换：
 
