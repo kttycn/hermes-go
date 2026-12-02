@@ -676,8 +676,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       );
     }
 
-    // 空消息不过滤 user，但 assistant 没文本也没推理时不渲染
-    if (!isUser && message.text.isEmpty && (message.reasoning?.isEmpty ?? true)) {
+    // 空消息不过滤 user；assistant 同时检查 text 与 rendered，避免历史 MD 内容被误吞。
+    final hasRendered = message.rendered?.isNotEmpty ?? false;
+    if (!isUser &&
+        message.text.isEmpty &&
+        !hasRendered &&
+        (message.reasoning?.isEmpty ?? true)) {
       return const SizedBox.shrink();
     }
 
@@ -794,7 +798,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: Colors.grey.shade200),
             ),
-            child: Markdown(
+            child: MarkdownBody(
               styleSheet: MarkdownStyleSheet(
                 p: TextStyle(
                   fontSize: 13,
@@ -818,17 +822,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   /// 普通文本气泡：优先显示 rendered，其次 text；流式中显示光标。
+  /// assistant 历史内容按 Markdown 渲染（*、# 等与 Desktop 一致）；
+  /// user 输入不解析 Markdown，保持原样可复制。
   Widget _buildTextBlock(ChatMessage message, int index) {
     final displayText = message.rendered != null && message.rendered!.isNotEmpty
         ? message.rendered!
         : message.text;
     final showCursor = message.isStreaming && displayText.isEmpty;
+    final role = message.role.toLowerCase();
+    final isUser = role == 'user' || role == 'human';
 
-    return SelectableText(
-      showCursor ? '…' : displayText,
-      style: const TextStyle(
-        fontSize: 14,
-        height: 1.5,
+    // user 消息与流式中的 assistant 消息：纯文本（流式结束后整体渲染 Markdown）。
+    if (isUser || message.isStreaming || displayText.isEmpty) {
+      return SelectableText(
+        showCursor ? '…' : displayText,
+        style: const TextStyle(
+          fontSize: 14,
+          height: 1.5,
+        ),
+      );
+    }
+
+    // assistant 历史/完成后的消息：按 Markdown 渲染（MarkdownBody 无自带滚动视口，
+    // 可安全嵌入消息 ListView）。
+    return MarkdownBody(
+      data: displayText,
+      styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
+        p: const TextStyle(fontSize: 14, height: 1.5),
+        code: const TextStyle(
+          fontSize: 13,
+          fontFamily: 'monospace',
+        ),
       ),
     );
   }
