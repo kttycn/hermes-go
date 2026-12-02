@@ -77,7 +77,7 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.1 连接列表（首页）
 
-![连接列表](docs/screenshots/21_conn_list_light.png)
+![连接列表](docs/screenshots/21_conn_list_light.png?v=2)
 
 连接列表是应用首页，显示所有已保存的连接，每张卡片包含：
 
@@ -95,7 +95,7 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.2 新建/编辑连接
 
-![新建连接](docs/screenshots/22_conn_edit_light.png)
+![新建连接](docs/screenshots/22_conn_edit_light.png?v=2)
 
 连接编辑表单包含以下字段：
 
@@ -116,7 +116,7 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.3 会话列表
 
-![会话列表](docs/screenshots/23_sessions_light.png)
+![会话列表](docs/screenshots/23_sessions_light.png?v=2)
 
 点击连接列表中的任意连接卡片后进入会话列表，显示该连接下的所有会话：
 
@@ -130,7 +130,7 @@ API_SERVER_KEY=<你的密钥值>
 
 #### 4.4 聊天界面
 
-![聊天界面](docs/screenshots/24_chat_light.png)
+![聊天界面](docs/screenshots/24_chat_light.png?v=2)
 
 聊天界面是核心对话窗口：
 
