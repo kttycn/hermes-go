@@ -758,6 +758,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               border: Border.all(color: Colors.grey.shade300),
             ),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Icon(
                   expanded ? Icons.expand_less : Icons.expand_more,
@@ -765,24 +766,38 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   color: Colors.grey.shade600,
                 ),
                 const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    intentLabel,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.black87,
-                    ),
-                    overflow: TextOverflow.fade,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        intentLabel,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.black87,
+                        ),
+                        softWrap: true,
+                        overflow: TextOverflow.visible,
+                      ),
+                      if (!expanded && intentLabel.length > 60)
+                        const SizedBox(height: 2),
+                    ],
                   ),
                 ),
-                const Spacer(),
-                Text(
-                  message.isStreaming ? '推理中…' : '${reasoning.length} 字',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Colors.grey.shade600,
-                  ),
+                const SizedBox(width: 8),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      message.isStreaming ? '推理中…' : '${reasoning.length} 字',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.grey.shade600,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
