@@ -179,26 +179,47 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
   String _sessionsCacheKey(String connectionId) =>
       'hermes_go_sessions_cache_$connectionId';
 
-  /// 读取指定连接的会话清单缓存。
-  Future<List<dynamic>> _readSessionCache(String connectionId) async {
+  /// 读取指定连接的会话清单缓存（含置顶/隐藏/归档元数据）。
+  /// 返回 (会话清单, 元数据)；旧版纯数组缓存兼容为 (清单, 空元数据)。
+  Future<(List<dynamic>, Map<String, Map<String, dynamic>>)>
+      _readSessionCache(String connectionId) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_sessionsCacheKey(connectionId));
-      if (raw == null) return <dynamic>[];
-      final list = jsonDecode(raw) as List;
-      return list.cast<dynamic>();
+      if (raw == null) return (<dynamic>[], <String, Map<String, dynamic>>{});
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        // 旧版缓存：只有会话清单，无元数据。
+        return (decoded.cast<dynamic>(), <String, Map<String, dynamic>>{});
+      }
+      final map = decoded as Map;
+      final sessions = ((map['sessions'] ?? []) as List).cast<dynamic>();
+      final meta = <String, Map<String, dynamic>>{};
+      ((map['meta'] ?? {}) as Map).forEach((k, v) {
+        if (v is Map) {
+          meta[k.toString()] =
+              v.map((mk, mv) => MapEntry(mk.toString(), mv));
+        }
+      });
+      return (sessions, meta);
     } catch (_) {
-      return <dynamic>[];
+      return (<dynamic>[], <String, Map<String, dynamic>>{});
     }
   }
 
-  /// 将指定连接的会话清单写入缓存（最多保留最近 200 条）。
-  Future<void> _writeSessionCache(String connectionId, List<dynamic> sessions) async {
+  /// 将指定连接的会话清单 + 置顶/隐藏/归档元数据写入缓存（最多保留最近 200 条），
+  /// 离线或下次打开时通过缓存也能看到置顶清单。
+  Future<void> _writeSessionCache(String connectionId, List<dynamic> sessions,
+      Map<String, Map<String, dynamic>> metaById) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final toSave = sessions.take(200).toList();
+      final payload = {
+        'v': 2,
+        'sessions': sessions.take(200).toList(),
+        'meta': metaById,
+      };
       await prefs.setString(
-          _sessionsCacheKey(connectionId), jsonEncode(toSave));
+          _sessionsCacheKey(connectionId), jsonEncode(payload));
     } catch (_) {
       // 缓存写入失败不影响主流程。
     }
@@ -686,13 +707,14 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
     final manager = ref.read(connectionProvider);
     final connectionId = _connectionIdForManager(manager);
     if (connectionId != null && _connectionId != connectionId) {
-      // 连接切换：先加载该连接的缓存清单，立即显示，不为空。
+      // 连接切换：先加载该连接的缓存清单（含置顶元数据），立即显示，不为空。
       _connectionId = connectionId;
-      final cached = await _readSessionCache(connectionId);
+      final (cached, cachedMeta) = await _readSessionCache(connectionId);
       if (mounted && cached.isNotEmpty) {
         setState(() {
           _cachedSessions = cached;
           _sessions = cached;
+          _metaById = cachedMeta;
           _error = null;
         });
       }
@@ -730,9 +752,9 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         return;
       }
       _lastSignature = _signature(sessions, metaById);
-      // 将最新清单写入缓存（按连接 id 隔离），供下次打开优先显示。
+      // 将最新清单 + 置顶元数据写入缓存（按连接 id 隔离），供下次打开优先显示。
       if (connectionId != null) {
-        unawaited(_writeSessionCache(connectionId, sessions));
+        unawaited(_writeSessionCache(connectionId, sessions, metaById));
       }
       setState(() {
         _sessions = sessions;

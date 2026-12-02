@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -675,6 +676,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       );
     }
 
+    // 空消息不过滤 user，但 assistant 没文本也没推理时不渲染
+    if (!isUser && message.text.isEmpty && (message.reasoning?.isEmpty ?? true)) {
+      return const SizedBox.shrink();
+    }
+
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
@@ -718,10 +724,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 推理过程块：灰色背景，可折叠（点击标题展开/收起），标题"思考过程"。
+  /// 推理过程块：灰色背景，可折叠（点击标题展开/收起），标题显示推理意图摘要（推理内容首行），完整推理保持可折叠。
   Widget _buildReasoningBlock(ChatMessage message, int index) {
     final expanded = _reasoningExpanded.contains(index);
     final reasoning = message.reasoning!;
+    // 取推理首行作为意图，长度超过 100 字截断；若为空则显示「思考过程」
+    final intent = reasoning.split('\n').first.trim();
+    final intentLabel = intent.isEmpty ? '思考过程' : '推理意图：$intent';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -752,12 +761,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   color: Colors.grey.shade600,
                 ),
                 const SizedBox(width: 8),
-                const Text(
-                  '思考过程',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.black87,
+                Flexible(
+                  child: Text(
+                    intentLabel,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.black87,
+                    ),
+                    overflow: TextOverflow.fade,
                   ),
                 ),
                 const Spacer(),
@@ -782,14 +794,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: Colors.grey.shade200),
             ),
-            child: SelectableText(
-              reasoning,
-              style: const TextStyle(
-                fontSize: 13,
-                height: 1.5,
-                color: Colors.black87,
-                fontFamily: 'monospace',
+            child: Markdown(
+              styleSheet: MarkdownStyleSheet(
+                p: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: Colors.black87,
+                  fontFamily: 'monospace',
+                ),
+                code: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: Colors.black87,
+                  fontFamily: 'monospace',
+                ),
               ),
+              data: reasoning,
             ),
           ),
         ],
