@@ -1474,7 +1474,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     try {
       await manager.submitPrompt(sessionId, '/model $model');
       if (!mounted) return;
-      setState(() => _currentModel = model);
+      setState(() {
+        _currentModel = model;
+        _realModelShort = ''; // 重置短名，等待从 current.json 重新加载
+      });
+      await _loadRealModelShort();
       _showToast('已切换到 $model');
     } catch (e) {
       _showToast('切换模型失败: $e');
@@ -1786,14 +1790,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // 上下文相关：优先使用 context_max / context_used，回退到旧字段
     final contextMax = _toInt(pick('context_max'));
     final contextUsed = _toInt(pick('context_used'));
-    final _contextLength = contextMax ?? _toInt(pick('context_length'));
-    final _contextTokens = contextUsed ?? _toInt(pick('context_tokens'));
+    final contextLength = contextMax ?? _toInt(pick('context_length'));
+    final contextTokens = contextUsed ?? _toInt(pick('context_tokens'));
 
     // TPS：优先 avg_tps，回退 tokens_per_s
-    final _tokensPerSec = _toDouble(pick('avg_tps')) ?? _toDouble(pick('tokens_per_s'));
+    final tokensPerSec = _toDouble(pick('avg_tps')) ?? _toDouble(pick('tokens_per_s'));
 
     // 缓存命中率：优先 cache_hit_pct，否则沿用原有 cache_read/prompt 计算
-    final _cacheHitPct = _toDouble(pick('cache_hit_pct')) ??
+    final cacheHitPct = _toDouble(pick('cache_hit_pct')) ??
         (_toInt(pick('cache_read_tokens')) != null &&
                 _toInt(pick('last_prompt_tokens')) != null &&
                 _toInt(pick('last_prompt_tokens'))! > 0
@@ -1804,10 +1808,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     if (!mounted) return;
     setState(() {
-      if (_tokensPerSec != null && _tokensPerSec > 0) this._tokensPerSec = _tokensPerSec;
-      if (_contextTokens != null) this._contextTokens = _contextTokens;
-      if (_contextLength != null && _contextLength > 0) this._contextLength = _contextLength;
-      if (_cacheHitPct != null) this._cacheHitPct = _cacheHitPct;
+      if (tokensPerSec != null && tokensPerSec > 0) this._tokensPerSec = tokensPerSec;
+      if (contextTokens != null) this._contextTokens = contextTokens;
+      if (contextLength != null && contextLength > 0) this._contextLength = contextLength;
+      if (cacheHitPct != null) this._cacheHitPct = cacheHitPct;
     });
     // 保存统计值，下次进入会话先显示历史数据。
     unawaited(_writeUsageCache());
