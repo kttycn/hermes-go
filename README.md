@@ -88,7 +88,7 @@ API_SERVER_KEY=<你的密钥值>
 
 ## 版本规则
 
-界面展示版本采用「日期 + 当日 build 序号」，例如 `20261202build3`，显示在连接界面的「Hermes go」标题旁。`pubspec.yaml` 中的 `1.0.0+1` 仍作为 Flutter 内部版本，不随展示版本修改。
+界面展示版本采用「日期 + 当日 build 序号」，例如 `20261203build1`，显示在连接界面的「Hermes go」标题旁。`pubspec.yaml` 中的 `1.0.0+1` 仍作为 Flutter 内部版本，不随展示版本修改。
 
 ## 构建
 
@@ -106,7 +106,7 @@ API_SERVER_KEY=<你的密钥值>
 
 ```bash
 flutter pub get
-flutter build apk --release --dart-define=APP_VERSION=20261202build1
+flutter build apk --release --dart-define=APP_VERSION=20261203build1
 ```
 
 ## 许可证
