@@ -256,6 +256,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 当前模型名（来自 resume info.model）
   String _currentModel = 'group/probe2';
 
+  /// 真实模型短名（从 magpie current.json 读取，如 deepseek-v4.1）
+  String _realModelShort = '';
+
   /// 缓存命中率（%）：实时来自 session.usage，初始来自 REST 行累计值
   double? _cacheHitPct;
   /// 每秒输出 token 数（最近一次调用）
@@ -296,6 +299,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     Future.microtask(() async {
       await _restoreMsgCache();
       _resume();
+      await _loadRealModelShort();
     });
   }
 
@@ -1282,12 +1286,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               const SizedBox(width: 8),
               Expanded(
                 child: Tooltip(
-                  message: '当前模型：$_currentModel（点击切换）',
-                  child: Text(
-                    _currentModel,
-                    style: const TextStyle(fontSize: 11.5),
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
+                  message: '当前模型：$_currentModel${_realModelShort.isNotEmpty ? '-$_realModelShort' : ''}（点击切换）',
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: _realModelShort.isEmpty
+                        ? Text(
+                            _currentModel,
+                            style: const TextStyle(fontSize: 11.5),
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 1,
+                          )
+                        : SizedBox(
+                            width: double.infinity,
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Text(
+                                '$_currentModel-$_realModelShort',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ),
                   ),
                 ),
               ),
@@ -2076,5 +2094,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   static String _shortId(String id) {
     return id.length > 8 ? '${id.substring(0, 8)}…' : id;
+  }
+
+  /// 从 magpie current.json 读取真实模型短名（如 deepseek-v4.1）
+  Future<void> _loadRealModelShort() async {
+    try {
+      final file = File(
+          r'C:\Users\admin\AppData\Local\Temp\magpie-free-token\current.json');
+      if (!await file.exists()) return;
+      final content = await file.readAsString();
+      final d = jsonDecode(content) as Map<String, dynamic>;
+      final lastServed = d['lastServed']?.toString() ?? '';
+      if (lastServed.isEmpty) return;
+      // 提取短名：workbuddy-ai/deepseek-v4.1-flash-sg -> deepseek-v4.1
+      final base = lastServed.split('/').last;
+      final short = base.split('-flash-').first;
+      if (!mounted) return;
+      setState(() => _realModelShort = short);
+    } catch (_) {
+      // 读取失败不影响主流程
+    }
   }
 }
