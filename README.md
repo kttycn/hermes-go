@@ -2,6 +2,12 @@
 
 Hermes go 是 Hermes Agent 的 Flutter Android 客户端，可在手机上管理连接、查看会话并进行实时对话。
 
+## 首页截图
+
+![连接列表](docs/screenshots/21_conn_list_light.png?v=4)
+![会话列表](docs/screenshots/23_sessions_light.png?v=4)
+![聊天界面](docs/screenshots/24_chat_light.png?v=4)
+
 ## 功能
 
 - 多连接管理：登录、编辑、删除，显示在线状态、实时时延和服务端 Hermes 版本号。
