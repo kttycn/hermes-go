@@ -11,15 +11,19 @@ TODAY="$(date +%Y%m%d)"
 COUNTER_FILE="tool/.build_counter"
 N=0
 
-# 计数格式为 YYYYMMDD:n；同一天递增，跨天从 1 重新开始。
+# 计数器为全局累计 build 次数，不再按天重置。
 if [ -f "$COUNTER_FILE" ]; then
-  IFS=':' read -r COUNTER_DATE COUNTER_N < "$COUNTER_FILE"
-  if [ "$COUNTER_DATE" = "$TODAY" ]; then
-    N="$COUNTER_N"
-  fi
+  RAW="$(cat "$COUNTER_FILE")"
+  # 兼容旧格式 "YYYYMMDD:N"，取冒号后的数字；新格式仅存数字
+  case "$RAW" in
+    *:*) N="${RAW##*:}" ;;
+    *)   N="$RAW" ;;
+  esac
+else
+  N=0
 fi
 N=$((N + 1))
-printf '%s:%s\n' "$TODAY" "$N" > "$COUNTER_FILE"
+echo "$N" > "$COUNTER_FILE"
 
 VER="${TODAY}build${N}"
 APK_DIR="build/app/outputs/flutter-apk"
