@@ -168,6 +168,32 @@ class ConnectionManager extends ChangeNotifier {
     return rows.map((r) => _stringKeyMap(r)).toList();
   }
 
+  /// 读取 magpie-free-token 状态控制台的当前模型状态。
+  /// 依次尝试：连接主机:18901（真机/桥接网络）→ 127.0.0.1:18901
+  /// （模拟器 `adb reverse tcp:18901 tcp:18901` 场景）。都失败返回 null。
+  Future<Map<String, dynamic>?> fetchMagpieState() async {
+    final config = _config;
+    final candidates = <String>[
+      if (config != null) 'http://${config.host}:18901/api/state',
+      'http://127.0.0.1:18901/api/state',
+    ];
+    for (final url in candidates) {
+      try {
+        final resp = await _dio.get(
+          url,
+          options: Options(
+            receiveTimeout: const Duration(seconds: 6),
+            sendTimeout: const Duration(seconds: 6),
+          ),
+        );
+        if (resp.statusCode == 200) return _stringKeyMap(resp.data);
+      } catch (_) {
+        // 下一个候选
+      }
+    }
+    return null;
+  }
+
   /// 通过 Dashboard REST 写会话元数据（改名/归档/隐藏/置顶），与 Desktop 同源持久化。
   Future<Map<String, dynamic>> patchSession(
     String sessionId, {

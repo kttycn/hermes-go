@@ -259,6 +259,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 真实模型短名（从 magpie current.json 读取，如 deepseek-v4.1）
   String _realModelShort = '';
 
+  /// magpie 状态轮询定时器（真实模型短名 / 上下文大小准实时刷新）
+  Timer? _modelStateTimer;
+
+  /// magpie 状态控制台报告的真实模型上下文大小（优先于 session.usage 的网关统一值）
+  int? _magpieCtxLength;
+
   /// 缓存命中率（%）：实时来自 session.usage，初始来自 REST 行累计值
   double? _cacheHitPct;
   /// 每秒输出 token 数（最近一次调用）
@@ -301,6 +307,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _resume();
       await _loadRealModelShort();
     });
+    // 定时轮询 magpie 状态：路由组真实模型短名 + 上下文大小准实时刷新
+    _modelStateTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!mounted) return;
+      unawaited(_loadRealModelShort());
+    });
   }
 
   @override
@@ -316,6 +327,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   @override
   void dispose() {
+    _modelStateTimer?.cancel();
     _marqueeController.dispose();
     _eventSubscription?.cancel();
     _inputController.dispose();
@@ -1286,7 +1298,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               const SizedBox(width: 8),
               Expanded(
                 child: Tooltip(
-                  message: '当前模型：$_currentModel${_realModelShort.isNotEmpty ? '-$_realModelShort' : ''}（点击切换）',
+                  message: '当前模型：$_currentModel${_realModelShort.isNotEmpty ? ' - $_realModelShort' : ''}（点击切换）',
                   child: SizedBox(
                     width: double.infinity,
                     child: _realModelShort.isEmpty
@@ -1301,7 +1313,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                             child: SingleChildScrollView(
                               scrollDirection: Axis.horizontal,
                               child: Text(
-                                '$_currentModel-$_realModelShort',
+                                '$_currentModel - $_realModelShort',
                                 style: const TextStyle(fontSize: 11.5),
                               ),
                             ),
@@ -1380,7 +1392,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   Widget _buildContextSizePill() {
-    final total = _contextLength;
+    // magpie 状态的真实模型上下文优先（session.usage 是网关对路由组的统一值）
+    final total = _magpieCtxLength ?? _contextLength;
     return SizedBox(
       width: double.infinity,
       child: _StatPill(
@@ -1396,7 +1409,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 上下文水位胶囊：已用/总量，颜色随水位升高。
   Widget _buildContextPill() {
     final used = _contextTokens;
-    final total = _contextLength;
+    final total = _magpieCtxLength ?? _contextLength;
     double? pct;
     if (used != null && total != null && total > 0) pct = used / total * 100;
     final color = pct == null
@@ -1808,10 +1821,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     if (!mounted) return;
     setState(() {
-      if (tokensPerSec != null && tokensPerSec > 0) this._tokensPerSec = tokensPerSec;
-      if (contextTokens != null) this._contextTokens = contextTokens;
-      if (contextLength != null && contextLength > 0) this._contextLength = contextLength;
-      if (cacheHitPct != null) this._cacheHitPct = cacheHitPct;
+      if (tokensPerSec != null && tokensPerSec > 0) _tokensPerSec = tokensPerSec;
+      if (contextTokens != null) _contextTokens = contextTokens;
+      if (contextLength != null && contextLength > 0) _contextLength = contextLength;
+      if (cacheHitPct != null) _cacheHitPct = cacheHitPct;
     });
     // 保存统计值，下次进入会话先显示历史数据。
     unawaited(_writeUsageCache());
@@ -2100,21 +2113,45 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return id.length > 8 ? '${id.substring(0, 8)}…' : id;
   }
 
-  /// 从 magpie current.json 读取真实模型短名（如 deepseek-v4.1）
+  /// 从 magpie 状态控制台（/api/state）读取真实模型信息：
+  /// 短名（intell.name，如 "DeepSeek V4.1 Flash"）、上下文大小（ctx.context）。
+  /// 定时轮询保持准实时；失败时保留上次结果，不影响主流程。
   Future<void> _loadRealModelShort() async {
     try {
-      final file = File(
-          r'C:\Users\admin\AppData\Local\Temp\magpie-free-token\current.json');
-      if (!await file.exists()) return;
-      final content = await file.readAsString();
-      final d = jsonDecode(content) as Map<String, dynamic>;
-      final lastServed = d['lastServed']?.toString() ?? '';
-      if (lastServed.isEmpty) return;
-      // 提取短名：workbuddy-ai/deepseek-v4.1-flash-sg -> deepseek-v4.1
-      final base = lastServed.split('/').last;
-      final short = base.split('-flash-').first;
+      final manager = ref.read(connectionProvider);
+      final state = await manager.fetchMagpieState();
+      if (state == null) return;
+      final current = state['current'];
+      if (current is! Map) return;
+      final cur = current.map((k, v) => MapEntry(k.toString(), v));
+      // 真实模型短名：优先 intell.name（人可读），回退 last_served 提取
+      String short = '';
+      final intell = cur['intell'];
+      if (intell is Map && intell['name'] != null) {
+        short = intell['name'].toString();
+      }
+      if (short.isEmpty) {
+        final lastServed = cur['last_served']?.toString() ?? '';
+        if (lastServed.isNotEmpty) {
+          final base = lastServed.split('/').last;
+          // raccoon/sn-deepseek-v4-1-flash-1017 -> deepseek-v4-1-flash
+          short = base
+              .replaceFirst(RegExp(r'^sn-'), '')
+              .replaceFirst(RegExp(r'-\d{3,}$'), '');
+        }
+      }
+      // 上下文大小：magpie 报告的是真实模型的上下文，比 session.usage 的
+      // 网关统一值（group 报告值）更准，所以只要拿到就覆盖
+      final ctx = cur['ctx'];
+      int? ctxLen;
+      if (ctx is Map && ctx['context'] != null) {
+        ctxLen = int.tryParse(ctx['context'].toString());
+      }
       if (!mounted) return;
-      setState(() => _realModelShort = short);
+      setState(() {
+        if (short.isNotEmpty) _realModelShort = short;
+        if (ctxLen != null && ctxLen > 0) _magpieCtxLength = ctxLen;
+      });
     } catch (_) {
       // 读取失败不影响主流程
     }
