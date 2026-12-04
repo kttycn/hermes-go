@@ -215,6 +215,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   final _inputFocus = FocusNode();
   final List<ChatMessage> _messages = <ChatMessage>[];
   final _scrollController = ScrollController();
+  /// 消息列表视口 GlobalKey，用于计算 prompt 导航的视口顶部世界坐标。
+  final GlobalKey _listViewKey = GlobalKey();
+  /// 每条用户 prompt 的 GlobalKey（按 _messages 真实索引）。
+  final Map<int, GlobalKey> _promptKeys = <int, GlobalKey>{};
+  /// 向下箭头单击/双击区分计时器（260ms 内二次点按 = 双击到底部）。
+  Timer? _downTapTimer;
   late final AnimationController _marqueeController;
 
   /// 当前连接 id（host:port）与会话 id，用于缓存键隔离。
@@ -256,15 +262,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 当前模型名（来自 resume info.model）
   String _currentModel = 'group/probe2';
 
-  /// 真实模型短名（从 magpie current.json 读取，如 deepseek-v4.1）
-  String _realModelShort = '';
-
-  /// magpie 状态轮询定时器（真实模型短名 / 上下文大小准实时刷新）
-  Timer? _modelStateTimer;
-
-  /// magpie 状态控制台报告的真实模型上下文大小（优先于 session.usage 的网关统一值）
-  int? _magpieCtxLength;
-
   /// 缓存命中率（%）：实时来自 session.usage，初始来自 REST 行累计值
   double? _cacheHitPct;
   /// 每秒输出 token 数（最近一次调用）
@@ -305,12 +302,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     Future.microtask(() async {
       await _restoreMsgCache();
       _resume();
-      await _loadRealModelShort();
-    });
-    // 定时轮询 magpie 状态：路由组真实模型短名 + 上下文大小准实时刷新
-    _modelStateTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (!mounted) return;
-      unawaited(_loadRealModelShort());
     });
   }
 
@@ -327,7 +318,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   @override
   void dispose() {
-    _modelStateTimer?.cancel();
+    _downTapTimer?.cancel();
     _marqueeController.dispose();
     _eventSubscription?.cancel();
     _inputController.dispose();
@@ -411,6 +402,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           _messages
             ..clear()
             ..addAll(cached);
+          _promptKeys.clear();
           _loading = false;
         });
       }
@@ -621,6 +613,71 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// 上一条/下一条 prompt 导航：把目标用户消息滚动到视口顶部。
+  /// direction: -1 = 上一条（更早），+1 = 下一条（更新）。
+  void _scrollToPrompt(int direction) {
+    if (!_scrollController.hasClients) return;
+    final viewportBox =
+        _listViewKey.currentContext?.findRenderObject() as RenderBox?;
+    if (viewportBox == null || !viewportBox.attached) return;
+    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
+
+    // 收集所有 prompt 当前屏幕纵坐标（世界坐标 dy）。
+    final prompts = <MapEntry<int, double>>[];
+    _promptKeys.forEach((index, key) {
+      final box = key.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.attached && box.hasSize) {
+        prompts.add(MapEntry(index, box.localToGlobal(Offset.zero).dy));
+      }
+    });
+    if (prompts.isEmpty) return;
+
+    MapEntry<int, double>? target;
+    if (direction > 0) {
+      // 下一条：屏幕位置在视口顶部下方，且最靠近顶部。
+      final below = prompts.where((e) => e.value > viewportTop + 6).toList()
+        ..sort((a, b) => a.value.compareTo(b.value));
+      if (below.isNotEmpty) target = below.first;
+    } else {
+      // 上一条：屏幕位置在视口顶部上方，且最靠近顶部。
+      final above = prompts.where((e) => e.value < viewportTop - 6).toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      if (above.isNotEmpty) target = above.first;
+    }
+
+    if (target == null) {
+      // 没有更多 prompt：向下则直接到底部。
+      if (direction > 0) _scrollToBottomAndReset();
+      return;
+    }
+
+    // reverse 列表：屏幕位置 dy = viewportBottom - H + pixels，
+    // 故把某条滚到视口顶部所需 pixels 增量 = viewportTop - 当前 dy。
+    final position = _scrollController.position;
+    final targetPixels = (position.pixels - (target.value - viewportTop))
+        .clamp(0.0, position.maxScrollExtent);
+    _scrollController.animateTo(
+      targetPixels,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOut,
+    );
+  }
+
+  /// 向下箭头：单击 → 下一条 prompt；双击（260ms 内两次）→ 直接滚到底部。
+  void _handleDownArrow() {
+    if (_downTapTimer != null && _downTapTimer!.isActive) {
+      _downTapTimer!.cancel();
+      _downTapTimer = null;
+      _scrollToBottomAndReset();
+      return;
+    }
+    _downTapTimer = Timer(const Duration(milliseconds: 260), () {
+      _downTapTimer = null;
+      _scrollToPrompt(1);
+    });
+  }
+
+  /// 双击向下箭头：直接滚动到底部
   void _scrollToBottomAndReset() {
     if (_scrollController.hasClients) {
       _scrollController.animateTo(
@@ -665,12 +722,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // reverse 列表：index 0 固定在视口底部，进入会话天然就在最新消息处，
     // 新消息/流式追加也自动贴底 —— 无需依赖任何 scroll 计算时序。
     return ListView.builder(
+      key: _listViewKey,
       controller: _scrollController,
       padding: const EdgeInsets.symmetric(vertical: 8),
       reverse: true,
+      // 加大缓存范围：让视口上/下若干屏内的 prompt 也被构建，
+      // 供 GlobalKey 定位实现「上一条/下一条 prompt」导航（懒列表默认只建可见项）。
+      cacheExtent: 20000,
       itemCount: _messages.length,
-      itemBuilder: (context, index) =>
-          _buildMessage(_messages[_messages.length - 1 - index], _messages.length - 1 - index),
+      itemBuilder: (context, index) {
+        final realIndex = _messages.length - 1 - index;
+        final message = _messages[realIndex];
+        final role = message.role.toLowerCase();
+        final isUser = role == 'user' || role == 'human';
+        final child = _buildMessage(message, realIndex);
+        if (isUser) {
+          return KeyedSubtree(
+            key: _promptKeys.putIfAbsent(realIndex, () => GlobalKey()),
+            child: child,
+          );
+        }
+        return child;
+      },
     );
   }
 
@@ -1139,16 +1212,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
+  /// 是否已从 gateway 成功获取过模型列表（首次打开模型面板时拉取）。
+  bool _modelsFetched = false;
+
   /// 当前可用模型列表（来自 config.yaml providers.magpie.models）。
   /// 本后端版本无 session.mutate，切换模型通过 Hermes 斜杠命令 `/model <name>` 实现。
-  static const List<String> _availableModels = <String>[
+  List<String> _availableModels = <String>[
     'group/probe2',
-    'deepseek/deepseek-flash',
-    'deepseek/deepseek-v4-pro',
+    'magpie/magpie-free-token/probe2-auto',
+    'magpie/deepseek/deepseek-flash',
     'opencode-zen/big-pickle',
-    'opencode-zen/glm-5.3',
     'opencode-zen/gpt-5.2',
     'opencode-zen/gemini-3.8-flash',
+    'opencode-zen/claude-sonnet-4.5',
+    'opencode-zen/claude-opus-4.6',
+    'opencode-zen/gemini-3.1-pro',
+    'opencode-zen/qwen-3.5-coder',
+    'opencode-zen/minimax-m2.5',
+    'opencode-zen/kimi-k2.6',
+    'opencode-zen/glm-5',
+    'opencode-zen/grok-code',
   ];
 
   Widget _buildInput() {
@@ -1192,7 +1275,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                // 历史翻页按钮：与键盘上/下箭头等价，触屏可点。
+                // prompt 导航按钮：上一条 / 下一条（双击到底部）。
                 SizedBox(
                   width: 34,
                   child: Column(
@@ -1202,20 +1285,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         height: 30,
                         child: IconButton(
                           icon: const Icon(Icons.keyboard_arrow_up, size: 20),
-                          tooltip: '上一条历史 (↑)',
+                          tooltip: '上一条 prompt',
                           padding: EdgeInsets.zero,
-                          onPressed:
-                              _inputHistory.isEmpty ? null : _historyUp,
+                          onPressed: () => _scrollToPrompt(-1),
                         ),
                       ),
                       SizedBox(
                         height: 30,
                         child: IconButton(
                           icon: const Icon(Icons.keyboard_arrow_down, size: 20),
-                          tooltip: '下一条历史 (↓)',
+                          tooltip: '下一条 prompt（双击到底部）',
                           padding: EdgeInsets.zero,
-                          onPressed:
-                              _historyPos < 0 ? null : _historyDown,
+                          onPressed: _handleDownArrow,
                         ),
                       ),
                     ],
@@ -1298,26 +1379,46 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               const SizedBox(width: 8),
               Expanded(
                 child: Tooltip(
-                  message: '当前模型：$_currentModel${_realModelShort.isNotEmpty ? ' - $_realModelShort' : ''}（点击切换）',
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: _realModelShort.isEmpty
-                        ? Text(
-                            _currentModel,
-                            style: const TextStyle(fontSize: 11.5),
-                            overflow: TextOverflow.ellipsis,
-                            maxLines: 1,
-                          )
-                        : SizedBox(
-                            width: double.infinity,
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: Text(
-                                '$_currentModel - $_realModelShort',
-                                style: const TextStyle(fontSize: 11.5),
-                              ),
+                  message: '当前模型：$_currentModel（点击切换）',
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final painter = TextPainter(
+                        text: TextSpan(
+                          text: _currentModel,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        maxLines: 1,
+                        textDirection: TextDirection.ltr,
+                      )..layout();
+                      // 仅当模型名超出胶囊可显示宽度时才跑马灯滚动。
+                      if (painter.width <= constraints.maxWidth) {
+                        return Text(
+                          _currentModel,
+                          style: const TextStyle(fontSize: 11.5),
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                        );
+                      }
+                      return ClipRect(
+                        child: AnimatedBuilder(
+                          animation: _marqueeController,
+                          builder: (context, child) => Transform.translate(
+                            offset: Offset(
+                                -painter.width * _marqueeController.value, 0),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(_currentModel,
+                                    style: const TextStyle(fontSize: 11.5)),
+                                const SizedBox(width: 24),
+                                Text(_currentModel,
+                                    style: const TextStyle(fontSize: 11.5)),
+                              ],
                             ),
                           ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
@@ -1392,8 +1493,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   Widget _buildContextSizePill() {
-    // magpie 状态的真实模型上下文优先（session.usage 是网关对路由组的统一值）
-    final total = _magpieCtxLength ?? _contextLength;
+    final total = _contextLength;
     return SizedBox(
       width: double.infinity,
       child: _StatPill(
@@ -1409,7 +1509,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 上下文水位胶囊：已用/总量，颜色随水位升高。
   Widget _buildContextPill() {
     final used = _contextTokens;
-    final total = _magpieCtxLength ?? _contextLength;
+    final total = _contextLength;
     double? pct;
     if (used != null && total != null && total > 0) pct = used / total * 100;
     final color = pct == null
@@ -1442,34 +1542,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   Future<void> _showModelPicker() async {
+    // 首次打开时从 gateway 实时获取模型列表（经 Dashboard 认证，复用现有 _cookieHeader）。
+    if (!_modelsFetched) {
+      final manager = ref.read(connectionProvider);
+      final models = await manager.fetchModelOptions();
+      if (!mounted) return;
+      if (models.isNotEmpty) {
+        setState(() {
+          _availableModels = models;
+          _modelsFetched = true;
+        });
+      }
+    }
+    if (!mounted) return;
     final selected = await showModalBottomSheet<String>(
       context: context,
-      builder: (context) {
-        return SafeArea(
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text('选择模型',
-                    style: TextStyle(fontWeight: FontWeight.bold)),
-              ),
-              for (final model in _availableModels)
-                ListTile(
-                  dense: true,
-                  leading: Icon(
-                    model == _currentModel
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_unchecked,
-                    size: 20,
-                  ),
-                  title: Text(model),
-                  onTap: () => Navigator.of(context).pop(model),
-                ),
-            ],
-          ),
-        );
-      },
+      isScrollControlled: true,
+      builder: (context) => _ModelPickerSheet(
+        currentModel: _currentModel,
+        availableModels: _availableModels,
+      ),
     );
     if (selected == null || !mounted) return;
     if (selected == _currentModel) return;
@@ -1489,9 +1581,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       if (!mounted) return;
       setState(() {
         _currentModel = model;
-        _realModelShort = ''; // 重置短名，等待从 current.json 重新加载
       });
-      await _loadRealModelShort();
       _showToast('已切换到 $model');
     } catch (e) {
       _showToast('切换模型失败: $e');
@@ -1904,6 +1994,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         _messages
           ..clear()
           ..addAll(messages);
+        _promptKeys.clear();
         _streamingIndex = null;
         _error = null;
         _userScrolledUp = false;
@@ -2112,48 +2203,161 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   static String _shortId(String id) {
     return id.length > 8 ? '${id.substring(0, 8)}…' : id;
   }
+}
 
-  /// 从 magpie 状态控制台（/api/state）读取真实模型信息：
-  /// 短名（intell.name，如 "DeepSeek V4.1 Flash"）、上下文大小（ctx.context）。
-  /// 定时轮询保持准实时；失败时保留上次结果，不影响主流程。
-  Future<void> _loadRealModelShort() async {
-    try {
-      final manager = ref.read(connectionProvider);
-      final state = await manager.fetchMagpieState();
-      if (state == null) return;
-      final current = state['current'];
-      if (current is! Map) return;
-      final cur = current.map((k, v) => MapEntry(k.toString(), v));
-      // 真实模型短名：优先 intell.name（人可读），回退 last_served 提取
-      String short = '';
-      final intell = cur['intell'];
-      if (intell is Map && intell['name'] != null) {
-        short = intell['name'].toString();
-      }
-      if (short.isEmpty) {
-        final lastServed = cur['last_served']?.toString() ?? '';
-        if (lastServed.isNotEmpty) {
-          final base = lastServed.split('/').last;
-          // raccoon/sn-deepseek-v4-1-flash-1017 -> deepseek-v4-1-flash
-          short = base
-              .replaceFirst(RegExp(r'^sn-'), '')
-              .replaceFirst(RegExp(r'-\d{3,}$'), '');
-        }
-      }
-      // 上下文大小：magpie 报告的是真实模型的上下文，比 session.usage 的
-      // 网关统一值（group 报告值）更准，所以只要拿到就覆盖
-      final ctx = cur['ctx'];
-      int? ctxLen;
-      if (ctx is Map && ctx['context'] != null) {
-        ctxLen = int.tryParse(ctx['context'].toString());
-      }
-      if (!mounted) return;
-      setState(() {
-        if (short.isNotEmpty) _realModelShort = short;
-        if (ctxLen != null && ctxLen > 0) _magpieCtxLength = ctxLen;
-      });
-    } catch (_) {
-      // 读取失败不影响主流程
-    }
+/// 模型选择底部面板（带过滤文本框）。
+///
+/// 独立 StatefulWidget：过滤文本框的 controller / focus 生命周期由本组件管理，
+/// 关闭面板即 dispose，避免跨弹窗残留；再次打开时过滤为空。
+/// 模型列表来自 gateway 实时获取（传入 availableModels），不读取本地文件 / 仓。
+class _ModelPickerSheet extends StatefulWidget {
+  const _ModelPickerSheet({
+    required this.currentModel,
+    required this.availableModels,
+  });
+
+  /// 当前会话已选模型，用于渲染选中态。
+  final String currentModel;
+
+  /// 可选模型列表（provider/model 格式），为空时回退硬编码默认值。
+  final List<String> availableModels;
+
+  @override
+  State<_ModelPickerSheet> createState() => _ModelPickerSheetState();
+}
+
+class _ModelPickerSheetState extends State<_ModelPickerSheet> {
+  final TextEditingController _filterController = TextEditingController();
+  final FocusNode _filterFocus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    // 默认不预设过滤文本，保持空过滤（显示全部模型）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _filterFocus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _filterController.dispose();
+    _filterFocus.dispose();
+    super.dispose();
+  }
+
+  /// 过滤规则：忽略大小写，按关键字 contains 匹配；空文本显示全部。
+  List<String> get _filteredModels {
+    final models = widget.availableModels;
+    final query = _filterController.text.trim().toLowerCase();
+    if (query.isEmpty) return models;
+    return models
+        .where((model) => model.toLowerCase().contains(query))
+        .toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final keyboard = media.viewInsets.bottom;
+    // 高度上限预留键盘空间；列表过长时内部滚动。
+    final maxHeight = (media.size.height - keyboard) * 0.75;
+    final filtered = _filteredModels;
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboard),
+      child: SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // 固定在顶部：标题 + 过滤框，不随列表滚动。
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('选择模型',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _filterController,
+                      focusNode: _filterFocus,
+                      textInputAction: TextInputAction.done,
+                      decoration: InputDecoration(
+                        hintText: '输入关键字过滤模型',
+                        prefixIcon: const Icon(Icons.search, size: 20),
+                        // 文本非空时显示清除按钮，点击清空并保持焦点。
+                        suffixIcon: _filterController.text.isEmpty
+                            ? null
+                            : IconButton(
+                                icon: const Icon(Icons.clear),
+                                tooltip: '清除过滤',
+                                onPressed: () {
+                                  _filterController.clear();
+                                  setState(() {});
+                                  _filterFocus.requestFocus();
+                                },
+                              ),
+                        isDense: true,
+                        border: const OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => setState(() {}),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              // 过滤后的模型列表，过长时可滚动。
+              Flexible(
+                child: filtered.isEmpty
+                    ? _buildEmptyState()
+                    : ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: filtered.length,
+                        itemBuilder: (context, index) {
+                          final model = filtered[index];
+                          return ListTile(
+                            dense: true,
+                            leading: Icon(
+                              model == widget.currentModel
+                                  ? Icons.radio_button_checked
+                                  : Icons.radio_button_unchecked,
+                              size: 20,
+                            ),
+                            title: Text(model),
+                            onTap: () => Navigator.of(context).pop(model),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 过滤后无匹配时的空状态。
+  Widget _buildEmptyState() {
+    final query = _filterController.text.trim();
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.search_off, size: 48),
+            const SizedBox(height: 12),
+            Text('没有匹配「$query」的模型'),
+            const SizedBox(height: 4),
+            Text(
+              '尝试其他关键字，或清除过滤条件',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

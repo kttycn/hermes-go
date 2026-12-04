@@ -4,9 +4,9 @@ Hermes go 是 Hermes Agent 的 Flutter Android 客户端，可在手机上管理
 
 ## 首页截图
 
-![连接列表](docs/screenshots/21_conn_list_light.png?v=4)
-![会话列表](docs/screenshots/23_sessions_light.png?v=4)
-![聊天界面](docs/screenshots/24_chat_light.png?v=4)
+<p align="center"><img src="docs/screenshots/21_conn_list_light.png" width="80%" alt=""/></p>
+<p align="center"><img src="docs/screenshots/23_sessions_light.png" width="80%" alt=""/></p>
+<p align="center"><img src="docs/screenshots/24_chat_light.png" width="80%" alt=""/></p>
 
 ## 功能
 

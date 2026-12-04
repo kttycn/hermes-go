@@ -168,31 +168,6 @@ class ConnectionManager extends ChangeNotifier {
     return rows.map((r) => _stringKeyMap(r)).toList();
   }
 
-  /// 读取 magpie-free-token 状态控制台的当前模型状态。
-  /// 依次尝试：连接主机:18901（真机/桥接网络）→ 127.0.0.1:18901
-  /// （模拟器 `adb reverse tcp:18901 tcp:18901` 场景）。都失败返回 null。
-  Future<Map<String, dynamic>?> fetchMagpieState() async {
-    final config = _config;
-    final candidates = <String>[
-      if (config != null) 'http://${config.host}:18901/api/state',
-      'http://127.0.0.1:18901/api/state',
-    ];
-    for (final url in candidates) {
-      try {
-        final resp = await _dio.get(
-          url,
-          options: Options(
-            receiveTimeout: const Duration(seconds: 6),
-            sendTimeout: const Duration(seconds: 6),
-          ),
-        );
-        if (resp.statusCode == 200) return _stringKeyMap(resp.data);
-      } catch (_) {
-        // 下一个候选
-      }
-    }
-    return null;
-  }
 
   /// 通过 Dashboard REST 写会话元数据（改名/归档/隐藏/置顶），与 Desktop 同源持久化。
   Future<Map<String, dynamic>> patchSession(
@@ -455,6 +430,49 @@ class ConnectionManager extends ChangeNotifier {
   void _cancelReconnect() {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+  }
+
+  /// 从 gateway 获取可用模型列表（经 Dashboard 认证，复用现有 _cookieHeader）
+  /// 返回格式为 provider/model 字符串列表，已按约束剔除禁用/付费模型
+  Future<List<String>> fetchModelOptions() async {
+    if (config == null || _cookieHeader == null) return <String>[];
+    try {
+      final resp = await _dio.get(
+        '${config!.baseUrl}/api/model/options',
+        options: Options(
+          headers: {'Cookie': _cookieHeader},
+          receiveTimeout: const Duration(seconds: 10),
+        ),
+      );
+      if (resp.statusCode != 200) return <String>[];
+      final data = resp.data as Map<String, dynamic>?;
+      if (data == null) return <String>[];
+      final providers = data['providers'] as List<dynamic>? ?? [];
+      // 用 Set 去重：同一模型可能挂在多个 provider 下，避免清单出现重复项。
+      final models = <String>{};
+      for (var p in providers) {
+        final ps = p['models'] as List<dynamic>? ?? [];
+        for (var m in ps) {
+          if (m is String) models.add(m);
+        }
+      }
+      // 按约束剔除已禁用/付费模型（gateway 返回的 id 可能不带 provider 前缀，按短名匹配）
+      return models
+          .where((m) {
+            final id = m.split('/').last;
+            // 付费禁用：deepseek-v4.1-flash / deepseek-v4-pro
+            if (id == 'deepseek-v4.1-flash' || id == 'deepseek-v4-pro') {
+              return false;
+            }
+            // kiro/glm-5 配额已尽
+            if (m.startsWith('kiro/') && id == 'glm-5') return false;
+            return true;
+          })
+          .toList()
+        ..sort();
+    } catch (_) {
+      return <String>[];
+    }
   }
 
   void _setConnected(bool value) {

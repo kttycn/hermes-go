@@ -42,8 +42,7 @@ final styleNameProvider = Provider<String>((ref) {
   return ref.watch(themeModeProvider) == ThemeMode.light ? '浅色' : '深色';
 });
 
-/// 设置页：风格（深色/浅色）切换。
-/// 参照 magpie-free-token 控制台：默认深色，浅色为白底蓝调。
+/// 设置页：风格（深色/浅色）切换。默认深色，浅色为白底蓝调。
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 
