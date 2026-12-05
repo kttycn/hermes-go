@@ -262,6 +262,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 全屏输入模式（全屏输入按钮点开后全屏编辑，点击返回）
   bool _fullScreenInput = false;
 
+  /// 是否显示全屏输入按钮（输入内容达到三行及以上时显示）
+  bool _showFullScreenButton = false;
+
+  /// 估算输入框实际行数：按字符数折算（中文按 1 字符/列，英文按 0.6 字符/列），
+  /// 兼容自动折行场景，使三行及以上时才显示全屏输入按钮。
+  int _estimateLineCount(String text) {
+    if (text.isEmpty) return 1;
+    var lines = 1;
+    var col = 0.0;
+    for (final ch in text.runes) {
+      final cp = String.fromCharCode(ch);
+      final width = RegExp(r'^[\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]$')
+              .hasMatch(cp)
+          ? 1.0
+          : 0.6;
+      col += width;
+      if (col >= 28) {
+        lines++;
+        col = 0;
+      }
+    }
+    return lines;
+  }
+
   /// 当前模型名（来自 resume info.model）
   String _currentModel = 'group/probe2';
 
@@ -1375,13 +1399,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         _historyPos = -1;
                       }
                       unawaited(_saveDraft(_inputController.text));
+                      setState(() {
+                        _showFullScreenButton =
+                            _estimateLineCount(_inputController.text) >= 3;
+                      });
                     },
                   ),
                 ),
                 Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (_inputController.text.split('\n').length >= 3)
+                    if (_showFullScreenButton)
                       IconButton(
                         icon: const Icon(Icons.fullscreen),
                         tooltip: '全屏输入',
