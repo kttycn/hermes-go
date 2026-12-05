@@ -1381,11 +1381,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    IconButton(
-                      icon: const Icon(Icons.fullscreen),
-                      tooltip: '全屏输入',
-                      onPressed: () => setState(() => _fullScreenInput = !_fullScreenInput),
-                    ),
+                    if (_inputController.text.split('\n').length >= 3)
+                      IconButton(
+                        icon: const Icon(Icons.fullscreen),
+                        tooltip: '全屏输入',
+                        onPressed: () => setState(() => _fullScreenInput = !_fullScreenInput),
+                      ),
                     IconButton(
                       icon: const Icon(Icons.send),
                       tooltip: '发送',
