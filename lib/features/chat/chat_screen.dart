@@ -219,8 +219,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   final GlobalKey _listViewKey = GlobalKey();
   /// 每条用户 prompt 的 GlobalKey（按 _messages 真实索引）。
   final Map<int, GlobalKey> _promptKeys = <int, GlobalKey>{};
-  /// 向下箭头单击/双击区分计时器（260ms 内二次点按 = 双击到底部）。
-  Timer? _downTapTimer;
+  /// 向下箭头上次点按时间（350ms 内二次点按 = 双击到底部）。
+  DateTime? _lastDownTapAt;
   late final AnimationController _marqueeController;
 
   /// 当前连接 id（host:port）与会话 id，用于缓存键隔离。
@@ -318,7 +318,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   @override
   void dispose() {
-    _downTapTimer?.cancel();
     _marqueeController.dispose();
     _eventSubscription?.cancel();
     _inputController.dispose();
@@ -663,18 +662,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 向下箭头：单击 → 下一条 prompt；双击（260ms 内两次）→ 直接滚到底部。
+  /// 向下箭头：单击立即 → 下一条 prompt（当前已是最后一条时 → 最底下）；
+  /// 双击（350ms 内第二次点按）→ 直接滚到最底下。单击不等待，保证"快速"。
   void _handleDownArrow() {
-    if (_downTapTimer != null && _downTapTimer!.isActive) {
-      _downTapTimer!.cancel();
-      _downTapTimer = null;
+    final now = DateTime.now();
+    if (_lastDownTapAt != null &&
+        now.difference(_lastDownTapAt!) < const Duration(milliseconds: 350)) {
+      _lastDownTapAt = null;
       _scrollToBottomAndReset();
       return;
     }
-    _downTapTimer = Timer(const Duration(milliseconds: 260), () {
-      _downTapTimer = null;
-      _scrollToPrompt(1);
-    });
+    _lastDownTapAt = now;
+    _scrollToPrompt(1);
   }
 
   /// 双击向下箭头：直接滚动到底部
