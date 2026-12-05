@@ -662,6 +662,34 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// 输入框多行上下移动：把光标移到上/下一行（列尽量保持），TextField 随之滚动。
+  /// dir: -1 上一行，+1 下一行。供输入框左侧箭头使用。
+  void _inputLineMove(int dir) {
+    final text = _inputController.text;
+    final sel = _inputController.selection;
+    if (text.isEmpty || !sel.isValid) return;
+    final caret = sel.baseOffset.clamp(0, text.length);
+    final lineStart = caret == 0 ? 0 : text.lastIndexOf('\n', caret - 1) + 1;
+    var lineEnd = text.indexOf('\n', caret);
+    if (lineEnd < 0) lineEnd = text.length;
+    final col = caret - lineStart;
+    int newCaret;
+    if (dir < 0) {
+      if (lineStart == 0) return; // 已在第一行
+      final prevEnd = lineStart - 1;
+      final prevStart = prevEnd == 0 ? 0 : text.lastIndexOf('\n', prevEnd - 1) + 1;
+      newCaret = prevStart + col.clamp(0, prevEnd - prevStart);
+    } else {
+      if (lineEnd == text.length) return; // 已在最后一行
+      final nextStart = lineEnd + 1;
+      var nextEnd = text.indexOf('\n', nextStart);
+      if (nextEnd < 0) nextEnd = text.length;
+      newCaret = nextStart + col.clamp(0, nextEnd - nextStart);
+    }
+    _inputController.selection = TextSelection.collapsed(offset: newCaret);
+    _inputFocus.requestFocus();
+  }
+
   /// 向下箭头：单击立即 → 下一条 prompt（当前已是最后一条时 → 最底下）；
   /// 双击（350ms 内第二次点按）→ 直接滚到最底下。单击不等待，保证"快速"。
   void _handleDownArrow() {
@@ -1274,7 +1302,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                // prompt 导航按钮：上一条 / 下一条（双击到底部）。
+                // 输入框左侧箭头：多行输入的上一行 / 下一行移动。
                 SizedBox(
                   width: 34,
                   child: Column(
@@ -1284,18 +1312,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         height: 30,
                         child: IconButton(
                           icon: const Icon(Icons.keyboard_arrow_up, size: 20),
-                          tooltip: '上一条 prompt',
+                          tooltip: '输入框上一行',
                           padding: EdgeInsets.zero,
-                          onPressed: () => _scrollToPrompt(-1),
+                          onPressed: () => _inputLineMove(-1),
                         ),
                       ),
                       SizedBox(
                         height: 30,
                         child: IconButton(
                           icon: const Icon(Icons.keyboard_arrow_down, size: 20),
-                          tooltip: '下一条 prompt（双击到底部）',
+                          tooltip: '输入框下一行',
                           padding: EdgeInsets.zero,
-                          onPressed: _handleDownArrow,
+                          onPressed: () => _inputLineMove(1),
                         ),
                       ),
                     ],
@@ -1338,6 +1366,34 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                       }
                       unawaited(_saveDraft(_inputController.text));
                     },
+                  ),
+                ),
+                const SizedBox(width: 4),
+                // 输入框右侧箭头：prompt 上一条 / 下一条定位（下单击下一条、双击到底）。
+                SizedBox(
+                  width: 34,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        height: 30,
+                        child: IconButton(
+                          icon: const Icon(Icons.keyboard_arrow_up, size: 20),
+                          tooltip: '上一条 prompt',
+                          padding: EdgeInsets.zero,
+                          onPressed: () => _scrollToPrompt(-1),
+                        ),
+                      ),
+                      SizedBox(
+                        height: 30,
+                        child: IconButton(
+                          icon: const Icon(Icons.keyboard_arrow_down, size: 20),
+                          tooltip: '下一条 prompt（双击到底部）',
+                          padding: EdgeInsets.zero,
+                          onPressed: _handleDownArrow,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(width: 8),
