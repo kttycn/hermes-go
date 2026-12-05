@@ -601,35 +601,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           ),
           if (_userScrolledUp)
             Positioned(
-              right: 12,
+              right: 16,
               bottom: 80,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  SizedBox(
-                    width: 44,
-                    height: 40,
-                    child: FloatingActionButton(
-                      heroTag: 'navUp',
-                      mini: true,
-                      backgroundColor: Theme.of(context).colorScheme.surface,
-                      onPressed: () => _scrollToPrompt(-1),
-                      tooltip: '上一条 prompt',
-                      child: const Icon(Icons.keyboard_arrow_up, size: 20),
-                    ),
+                  FloatingActionButton.small(
+                    heroTag: 'navUp',
+                    onPressed: () => _scrollToPrompt(-1),
+                    tooltip: '上一条 prompt',
+                    child: const Icon(Icons.keyboard_arrow_up, size: 20),
                   ),
                   const SizedBox(height: 6),
-                  SizedBox(
-                    width: 44,
-                    height: 40,
-                    child: FloatingActionButton(
-                      heroTag: 'navDown',
-                      mini: true,
-                      backgroundColor: Theme.of(context).colorScheme.surface,
-                      onPressed: _handleDownArrow,
-                      tooltip: '下一条 prompt（双击到底部）',
-                      child: const Icon(Icons.keyboard_arrow_down, size: 20),
-                    ),
+                  FloatingActionButton.small(
+                    heroTag: 'navDown',
+                    onPressed: _handleDownArrow,
+                    tooltip: '下一条 prompt（双击到底部）',
+                    child: const Icon(Icons.keyboard_arrow_down, size: 20),
                   ),
                 ],
               ),
@@ -1390,16 +1378,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     },
                   ),
                 ),
-                const SizedBox(width: 8),
-                IconButton(
-                  icon: const Icon(Icons.fullscreen),
-                  tooltip: '全屏输入',
-                  onPressed: () => setState(() => _fullScreenInput = !_fullScreenInput),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.send),
-                  tooltip: '发送',
-                  onPressed: _sending ? null : _send,
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.fullscreen),
+                      tooltip: '全屏输入',
+                      onPressed: () => setState(() => _fullScreenInput = !_fullScreenInput),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.send),
+                      tooltip: '发送',
+                      onPressed: _sending ? null : _send,
+                    ),
+                  ],
                 ),
               ],
             ),
