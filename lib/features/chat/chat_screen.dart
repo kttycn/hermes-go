@@ -626,7 +626,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           if (_userScrolledUp)
             Positioned(
               right: 16,
-              bottom: 80,
+              bottom: 160,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -1387,6 +1387,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                 _inputFocus.requestFocus();
                                 unawaited(_saveDraft(''));
                                 if (_historyPos >= 0) _historyPos = -1;
+                                setState(() => _showFullScreenButton = false);
                               },
                             )
                           : null,
