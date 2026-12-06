@@ -304,9 +304,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   void initState() {
     super.initState();
     _marqueeController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 12),
-    )..repeat(reverse: true, period: const Duration(seconds: 16));
+          vsync: this,
+          duration: const Duration(seconds: 12),
+        )..repeat();
     // 物理键盘上/下箭头在输入框内翻历史（终端行为）；其余按键交给 TextField。
     _inputFocus.onKeyEvent = (node, event) {
       if (event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -581,17 +581,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           animation: _marqueeController,
           builder: (context, child) {
             return Transform.translate(
-              offset: Offset(-textPainter.width * _marqueeController.value, 0),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(title,
-                      style: const TextStyle(
-                          fontSize: 18, fontWeight: FontWeight.w600)),
-                  const SizedBox(width: 24),
-                  Text(title,
-                      style: const TextStyle(
-                          fontSize: 18, fontWeight: FontWeight.w600)),
+                          offset: Offset(
+                              -(textPainter.width + 24) * _marqueeController.value, 0),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(title,
+                                  style: const TextStyle(
+                                      fontSize: 18, fontWeight: FontWeight.w600)),
+                              const SizedBox(width: 24),
+                              Text(title,
+                                  style: const TextStyle(
+                                      fontSize: 18, fontWeight: FontWeight.w600)),
                 ],
               ),
             );
@@ -1479,8 +1480,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         child: AnimatedBuilder(
                           animation: _marqueeController,
                           builder: (context, child) => Transform.translate(
-                            offset: Offset(
-                                -painter.width * _marqueeController.value, 0),
+                                                      offset: Offset(
+                                                          -(painter.width + 24) * _marqueeController.value,
+                                                          0),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [

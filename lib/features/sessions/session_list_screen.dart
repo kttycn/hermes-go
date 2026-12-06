@@ -453,9 +453,13 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
   Widget _buildSessionTile(
       dynamic session, String sessionId, bool isPinned, SessionMeta sessionMeta) {
     final serverTitle = _metaById[sessionId]?['title'];
-    final displayTitle = (serverTitle != null && serverTitle.toString().isNotEmpty)
-        ? serverTitle.toString()
-        : (sessionMeta.customNames[sessionId] ?? _sessionTitle(session));
+    final customName = sessionMeta.customNames[sessionId];
+    // 自定义名称（用户长按修改）优先于服务端标题，确保重命名后立即生效。
+    final displayTitle = (customName != null && customName.isNotEmpty)
+        ? customName
+        : ((serverTitle != null && serverTitle.toString().isNotEmpty)
+            ? serverTitle.toString()
+            : _sessionTitle(session));
     final tile = Container(
       // 置顶底色改为主题感知的极淡主色薄雾，避免深色主题下出现刺眼米黄色块。
       color: isPinned
