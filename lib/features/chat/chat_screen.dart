@@ -945,20 +945,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   Widget _buildErrorBanner() {
+    final scheme = Theme.of(context).colorScheme;
     return Container(
       width: double.infinity,
-      color: Colors.red.shade50,
+      color: scheme.errorContainer,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: Row(
         children: [
           Expanded(
             child: Text(
               _error!,
-              style: TextStyle(color: Colors.red.shade800, fontSize: 12),
+              style: TextStyle(color: scheme.onErrorContainer, fontSize: 12),
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.close, size: 16),
+            icon: Icon(Icons.close, size: 16, color: scheme.onErrorContainer),
             onPressed: () => setState(() => _error = null),
           ),
         ],
@@ -1074,6 +1075,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   /// 推理过程块：灰色背景，可折叠（点击标题展开/收起），标题显示推理意图摘要（推理内容首行），完整推理保持可折叠。
   Widget _buildReasoningBlock(ChatMessage message, int index) {
+    final scheme = Theme.of(context).colorScheme;
     final expanded = _reasoningExpanded.contains(index);
     final reasoning = message.reasoning!;
     // 取推理首行作为意图，长度超过 100 字截断；若为空则显示「思考过程」
@@ -1097,9 +1099,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
-              color: Colors.grey.shade100,
+              color: scheme.surfaceContainerHighest,
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.grey.shade300),
+              border: Border.all(color: scheme.outlineVariant),
             ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
@@ -1107,7 +1109,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 Icon(
                   expanded ? Icons.expand_less : Icons.expand_more,
                   size: 16,
-                  color: Colors.grey.shade600,
+                  color: scheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -1116,10 +1118,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     children: [
                       Text(
                         intentLabel,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: Colors.black87,
+                          color: scheme.onSurface,
                         ),
                         softWrap: true,
                         overflow: TextOverflow.visible,
@@ -1138,7 +1140,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                       message.isStreaming ? '推理中…' : '${reasoning.length} 字',
                       style: TextStyle(
                         fontSize: 11,
-                        color: Colors.grey.shade600,
+                        color: scheme.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -1153,24 +1155,41 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: Colors.grey.shade50,
+              color: scheme.surfaceContainerHighest,
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Colors.grey.shade200),
+              border: Border.all(color: scheme.outlineVariant),
             ),
             child: MarkdownBody(
-              styleSheet: MarkdownStyleSheet(
+              styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
+                  .copyWith(
                 p: TextStyle(
                   fontSize: 13,
                   height: 1.5,
-                  color: Colors.black87,
+                  color: scheme.onSurface,
                   fontFamily: 'monospace',
                 ),
                 code: TextStyle(
                   fontSize: 13,
                   height: 1.5,
-                  color: Colors.black87,
+                  color: scheme.onSurface,
                   fontFamily: 'monospace',
+                  backgroundColor: scheme.surfaceContainerHighest,
                 ),
+                codeblockDecoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                blockquoteDecoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                blockquote: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: scheme.onSurface,
+                ),
+                a: TextStyle(color: scheme.primary),
+                tableBorder: TableBorder.all(color: scheme.outlineVariant),
               ),
               data: reasoning,
             ),
@@ -1201,11 +1220,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     // assistant 历史/完成后的消息：按 Markdown 渲染（MarkdownBody 无自带滚动视口，
     // 可安全嵌入消息 ListView）。
+    final scheme = Theme.of(context).colorScheme;
     return MarkdownBody(
       data: displayText,
       styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-        p: const TextStyle(fontSize: 14, height: 1.5),
-        code: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+        a: TextStyle(color: scheme.primary),
+        p: TextStyle(fontSize: 14, height: 1.5, color: scheme.onSurface),
+        code: TextStyle(
+          fontSize: 13,
+          fontFamily: 'monospace',
+          color: scheme.onSurface,
+        ),
+        blockquote: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 14,
+          height: 1.5,
+        ),
+        codeblockDecoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        blockquoteDecoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        tableBorder: TableBorder.all(color: scheme.outlineVariant),
       ),
     );
   }
@@ -1316,7 +1355,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         fontSize: 11,
                         height: 1.35,
                         color: tc.status == 'error'
-                            ? Colors.red.shade700
+                            ? scheme.error
                             : scheme.onSurfaceVariant,
                       ),
                     ),
@@ -1377,10 +1416,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             child: SingleChildScrollView(
               child: SelectableText(
                 content,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11.5,
                   height: 1.4,
                   fontFamily: 'monospace',
+                  color: Theme.of(context).colorScheme.onSurface,
                 ),
               ),
             ),

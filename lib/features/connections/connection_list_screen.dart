@@ -436,15 +436,16 @@ class _ConnectionListScreenState extends ConsumerState<ConnectionListScreen> {
   }
 
   Widget _buildEmptyState() {
+    final scheme = Theme.of(context).colorScheme;
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.link_off, size: 64, color: Colors.grey.shade400),
+          Icon(Icons.link_off, size: 64, color: scheme.onSurfaceVariant),
           const SizedBox(height: 16),
           Text(
             '暂无保存的连接',
-            style: TextStyle(color: Colors.grey.shade600),
+            style: TextStyle(color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 24),
           FilledButton.icon(
@@ -609,9 +610,8 @@ class _ConnectionCard extends StatelessWidget {
                 width: double.infinity,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                  color: Colors.blue.shade50,
+                  color: colorScheme.primaryContainer,
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.blue.shade200),
                 ),
                 child: Row(
                   children: [
@@ -624,10 +624,10 @@ class _ConnectionCard extends StatelessWidget {
                     Expanded(
                       child: Text(
                         '尝试连接 ${connection.host}:${connection.port} ($secondsLeft s)',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w500,
-                          color: Colors.blue,
+                          color: colorScheme.onPrimaryContainer,
                         ),
                       ),
                     ),
@@ -733,7 +733,9 @@ class _OnlineBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
-        color: isOnline ? Colors.green.shade100 : Colors.grey.shade200,
+        color: isOnline
+            ? Colors.green.shade100.withAlpha(60)
+            : Colors.grey.withAlpha(60),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Row(
@@ -754,7 +756,7 @@ class _OnlineBadge extends StatelessWidget {
                 : '离线',
             style: TextStyle(
               fontSize: 12,
-              color: isOnline ? Colors.green.shade800 : Colors.grey.shade600,
+              color: isOnline ? Colors.green.shade300 : Colors.grey.shade400,
             ),
           ),
         ],

@@ -13,7 +13,8 @@ class ConnectionConfigScreen extends ConsumerStatefulWidget {
       _ConnectionConfigScreenState();
 }
 
-class _ConnectionConfigScreenState extends ConsumerState<ConnectionConfigScreen> {
+class _ConnectionConfigScreenState
+    extends ConsumerState<ConnectionConfigScreen> {
   final _hostController = TextEditingController(text: '192.168.3.184');
   final _portController = TextEditingController(text: '9119');
   final _usernameController = TextEditingController(text: 'admin');
@@ -62,7 +63,9 @@ class _ConnectionConfigScreenState extends ConsumerState<ConnectionConfigScreen>
                   padding: const EdgeInsets.only(bottom: 12),
                   child: Text(
                     _error!,
-                    style: TextStyle(color: Colors.red.shade800),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
                   ),
                 ),
               FilledButton(
