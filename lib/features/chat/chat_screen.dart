@@ -25,16 +25,22 @@ class ChatMessage {
 
   /// 'user' | 'assistant' | 'system' | 'tool'
   final String role;
+
   /// 普通回复文本（message.delta / message.complete 的 text）
   final String text;
+
   /// 思考/推理过程文本（reasoning.delta / thinking.delta / reasoning.available）
   final String? reasoning;
+
   /// message.delta 的 rendered 字段，优先于 text 显示
   final String? rendered;
+
   /// 工具调用列表（tool.start / tool.complete / tool.progress）
   final List<ToolCall> toolCalls;
+
   /// 是否正在流式（占位消息或 delta 未完结）
   final bool isStreaming;
+
   /// 'complete' | 'error' | 'interrupted'
   final String? status;
 
@@ -76,20 +82,28 @@ class ToolCall {
 
   final String toolId;
   final String name;
+
   /// 参数（Map 或 JSON 字符串）
   final dynamic args;
+
   /// 参数的文本展现（优先 argsText，其次把 args 序列化）
   final String? argsText;
+
   /// 工具返回的原始结果
   final dynamic result;
+
   /// 结果的文本展现
   final String? resultText;
+
   /// 结果摘要（tool.complete 的 summary）
   final String? summary;
+
   /// 'generating' | 'running' | 'complete' | 'error'
   final String status;
+
   /// 耗时（秒）
   final double? durationS;
+
   /// 工具产生或查看的本地图片路径
   final String? imagePath;
 
@@ -211,14 +225,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   };
 
   final _inputController = TextEditingController();
+
   /// 输入框焦点：拦截物理键盘上/下箭头翻历史。
   final _inputFocus = FocusNode();
   final List<ChatMessage> _messages = <ChatMessage>[];
   final _scrollController = ScrollController();
+
   /// 消息列表视口 GlobalKey，用于计算 prompt 导航的视口顶部世界坐标。
   final GlobalKey _listViewKey = GlobalKey();
+
   /// 每条用户 prompt 的 GlobalKey（按 _messages 真实索引）。
   final Map<int, GlobalKey> _promptKeys = <int, GlobalKey>{};
+
   /// 向下箭头上次点按时间（350ms 内二次点按 = 双击到底部）。
   DateTime? _lastDownTapAt;
   late final AnimationController _marqueeController;
@@ -226,12 +244,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 当前连接 id（host:port）与会话 id，用于缓存键隔离。
   /// 会话消息缓存 key（带会话 id + 连接 id 做隔离）。
   String? _msgCacheKey;
+
   /// 已从缓存回填的消息条数（用于缓存命中后不再重复回填）。
 
   /// 输入历史：发送过的消息，最新在前（index 0 = 最近一条），与最近一条相同不重复记录。
   final List<String> _inputHistory = <String>[];
+
   /// 当前历史浏览位置：-1 = 未在历史中（正常输入/草稿），0 = 最近一条，1 = 上一条…
   int _historyPos = -1;
+
   /// 进入历史前的草稿，翻回最新（_historyPos 归 -1）时恢复。
   String _draft = '';
 
@@ -240,6 +261,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   /// 哪个 reasoning 消息已展开（按消息索引）
   final Set<int> _reasoningExpanded = <int>{};
+
   /// 哪个 tool 的参数/结果已展开（按 toolId 或 toolId_result）
   final Set<String> _toolArgsExpanded = <String>{};
 
@@ -259,25 +281,43 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 是否已由用户手动向上滚动（远离底部），为 true 时停止自动滚动
   bool _userScrolledUp = false;
 
+  /// 用户离开底部后新增的消息条数（用于底部中间“N 行新内容”提示）。
+  /// 仅累计由流式/新消息事件追加的内容，用户回到底部或点击提示时清零。
+  int _newContentLines = 0;
+
+  /// 用户离开底部那一刻的内容总行数基准，用于计算新增行数。
+  int _linesAtScrollUp = 0;
+
   /// 全屏输入模式（全屏输入按钮点开后全屏编辑，点击返回）
   bool _fullScreenInput = false;
 
   /// 是否显示全屏输入按钮（输入内容达到三行及以上时显示）
   bool _showFullScreenButton = false;
 
-  /// 估算输入框实际行数：按字符数折算（中文按 1 字符/列，英文按 0.6 字符/列），
+  /// 根据当前输入文本重算“全屏输入按钮”可见性：为空一律隐藏；
+  /// 否则按估算行数，三行及以上才显示。任何文本变动都调用它保持同步。
+  void _refreshFullScreenButton() {
+    final text = _inputController.text;
+    final show = text.trim().isNotEmpty && _estimateLineCount(text) >= 3;
+    if (show != _showFullScreenButton) {
+      setState(() => _showFullScreenButton = show);
+    }
+  }
+
+  /// 估算输入框实际行数：按字符数折算（CJK 按 1 字符/列，其余按 0.6 字符/列），
   /// 兼容自动折行场景，使三行及以上时才显示全屏输入按钮。
+  /// 用码点区间直接判断，避免每字符正则开销（本方法会被高频调用）。
   int _estimateLineCount(String text) {
     if (text.isEmpty) return 1;
     var lines = 1;
     var col = 0.0;
-    for (final ch in text.runes) {
-      final cp = String.fromCharCode(ch);
-      final width = RegExp(r'^[\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]$')
-              .hasMatch(cp)
-          ? 1.0
-          : 0.6;
-      col += width;
+    for (final rune in text.runes) {
+      // CJK 统一表意文字 / CJK 标点 / 全角字符按 1 列，其余按 0.6 列。
+      final isWide =
+          (rune >= 0x4e00 && rune <= 0x9fff) ||
+          (rune >= 0x3000 && rune <= 0x303f) ||
+          (rune >= 0xff00 && rune <= 0xffef);
+      col += isWide ? 1.0 : 0.6;
       if (col >= 28) {
         lines++;
         col = 0;
@@ -286,13 +326,41 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return lines;
   }
 
+  /// 单段文本的逻辑行数（先按显式换行分段，再对每段做折行估算）。
+  int _lineCountOf(String text) {
+    if (text.isEmpty) return 0;
+    var lines = 0;
+    for (final seg in text.split('\n')) {
+      if (seg.isEmpty) {
+        lines += 1;
+      } else {
+        lines += _estimateLineCount(seg);
+      }
+    }
+    return lines;
+  }
+
+  /// 当前所有消息内容的总行数（正文 + 推理），用于计算离开底部后新增了多少行。
+  int _contentLineTotal() {
+    var total = 0;
+    for (final m in _messages) {
+      final text = m.text.isNotEmpty ? m.text : (m.rendered ?? '');
+      total += _lineCountOf(text);
+      final reasoning = m.reasoning ?? '';
+      if (reasoning.isNotEmpty) total += _lineCountOf(reasoning);
+    }
+    return total;
+  }
+
   /// 当前模型名（来自 resume info.model）
   String _currentModel = 'group/probe2';
 
   /// 缓存命中率（%）：实时来自 session.usage，初始来自 REST 行累计值
   double? _cacheHitPct;
+
   /// 每秒输出 token 数（最近一次调用）
   double? _tokensPerSec;
+
   /// 上下文水位：已用 / 总量
   int? _contextTokens;
   int? _contextLength;
@@ -304,9 +372,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   void initState() {
     super.initState();
     _marqueeController = AnimationController(
-          vsync: this,
-          duration: const Duration(seconds: 12),
-        )..repeat();
+      vsync: this,
+      duration: const Duration(seconds: 12),
+    )..repeat();
     // 物理键盘上/下箭头在输入框内翻历史（终端行为）；其余按键交给 TextField。
     _inputFocus.onKeyEvent = (node, event) {
       if (event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -322,6 +390,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     };
     _listenEvents();
     _scrollController.addListener(_onScroll);
+    // 输入内容任何变动（打字/清空/历史翻页/发送后清空/草稿恢复）都重算全屏按钮可见性，
+    // 确保“输入为空时全屏按钮一律不可见”。
+    _inputController.addListener(_refreshFullScreenButton);
     // 先确定连接 id 与缓存 key，再恢复缓存，最后异步拉取最新历史。
     _resolveConnectionId();
     _restoreDraft();
@@ -347,6 +418,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   void dispose() {
     _marqueeController.dispose();
     _eventSubscription?.cancel();
+    _inputController.removeListener(_refreshFullScreenButton);
     _inputController.dispose();
     _inputFocus.dispose();
     _scrollController.dispose();
@@ -417,10 +489,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       final cached = list
           .cast<Map<String, dynamic>>()
           .map(_messageFromCache)
-          .where((m) =>
-              m.text.isNotEmpty ||
-              (m.reasoning?.isNotEmpty ?? false) ||
-              m.toolCalls.isNotEmpty)
+          .where(
+            (m) =>
+                m.text.isNotEmpty ||
+                (m.reasoning?.isNotEmpty ?? false) ||
+                m.toolCalls.isNotEmpty,
+          )
           .toList();
       if (!mounted) return;
       if (cached.isNotEmpty) {
@@ -444,7 +518,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       final prefs = await SharedPreferences.getInstance();
       final toSave = _messages.reversed.take(120).toList().reversed.toList();
       await prefs.setString(
-          _msgCacheKey!, jsonEncode(toSave.map((m) => _msgToJson(m)).toList()));
+        _msgCacheKey!,
+        jsonEncode(toSave.map((m) => _msgToJson(m)).toList()),
+      );
     } catch (_) {
       // 缓存写入失败不影响主流程。
     }
@@ -452,32 +528,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   /// 把 ChatMessage 序列化为 JSON 可写入 shared_preferences 的 Map。
   Map<String, dynamic> _msgToJson(ChatMessage m) => {
-        'role': m.role,
-        'text': m.text,
-        'reasoning': m.reasoning,
-        'rendered': m.rendered,
-        'isStreaming': m.isStreaming,
-        'status': m.status,
-        'toolCalls': m.toolCalls.map((tc) => {
-              'toolId': tc.toolId,
-              'name': tc.name,
-              'args': tc.args,
-              'argsText': tc.argsText,
-              'result': tc.result,
-              'resultText': tc.resultText,
-              'summary': tc.summary,
-              'status': tc.status,
-              'durationS': tc.durationS,
-              'imagePath': tc.imagePath,
-            }).toList(),
-      };
+    'role': m.role,
+    'text': m.text,
+    'reasoning': m.reasoning,
+    'rendered': m.rendered,
+    'isStreaming': m.isStreaming,
+    'status': m.status,
+    'toolCalls': m.toolCalls
+        .map(
+          (tc) => {
+            'toolId': tc.toolId,
+            'name': tc.name,
+            'args': tc.args,
+            'argsText': tc.argsText,
+            'result': tc.result,
+            'resultText': tc.resultText,
+            'summary': tc.summary,
+            'status': tc.status,
+            'durationS': tc.durationS,
+            'imagePath': tc.imagePath,
+          },
+        )
+        .toList(),
+  };
 
   /// 从 v2 缓存还原一条时间线条目（完整字段：文本/推理/工具调用）。
   static ChatMessage _messageFromCache(Map<String, dynamic> map) {
-    final tools = (map['toolCalls'] is List ? map['toolCalls'] as List : const [])
-        .whereType<Map>()
-        .map((t) => _toolCallFromCache(_asMap(t)))
-        .toList();
+    final tools =
+        (map['toolCalls'] is List ? map['toolCalls'] as List : const [])
+            .whereType<Map>()
+            .map((t) => _toolCallFromCache(_asMap(t)))
+            .toList();
     return ChatMessage(
       role: (map['role'] ?? 'assistant').toString(),
       text: (map['text'] ?? '').toString(),
@@ -514,7 +595,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       if (draft.isNotEmpty) {
         _inputController.text = draft;
         _inputController.selection = TextSelection.collapsed(
-            offset: draft.length);
+          offset: draft.length,
+        );
       }
     } catch (_) {
       // 草稿读取失败不影响主流程。
@@ -549,11 +631,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // reverse 列表：pixels == 0 即最底部；向上滚动 pixels 增大。
     final atBottom = pixels <= 100;
     if (atBottom) {
-      _userScrolledUp = false;
+      // 回到底部：恢复自动滚动并清除“新内容”提示。
+      if (_userScrolledUp || _newContentLines != 0) {
+        _userScrolledUp = false;
+        _newContentLines = 0;
+        setState(() {});
+      }
     } else {
-      _userScrolledUp = true;
+      // 离开底部：首次进入时记录当前内容总行数作为基准。
+      if (!_userScrolledUp) {
+        _userScrolledUp = true;
+        _linesAtScrollUp = _contentLineTotal();
+        setState(() {});
+      }
     }
-    setState(() {});
   }
 
   /// 标题马队：文本过长时在 ClipRect 中左右往复平移；否则静态居中显示。
@@ -569,9 +660,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final fits = textPainter.width <= MediaQuery.of(context).size.width - 120;
 
     if (fits) {
-      return Text(title,
-          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-          overflow: TextOverflow.ellipsis);
+      return Text(
+        title,
+        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+        overflow: TextOverflow.ellipsis,
+      );
     }
 
     return ClipRect(
@@ -581,18 +674,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           animation: _marqueeController,
           builder: (context, child) {
             return Transform.translate(
-                          offset: Offset(
-                              -(textPainter.width + 24) * _marqueeController.value, 0),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(title,
-                                  style: const TextStyle(
-                                      fontSize: 18, fontWeight: FontWeight.w600)),
-                              const SizedBox(width: 24),
-                              Text(title,
-                                  style: const TextStyle(
-                                      fontSize: 18, fontWeight: FontWeight.w600)),
+              offset: Offset(
+                -(textPainter.width + 24) * _marqueeController.value,
+                0,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 24),
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                 ],
               ),
             );
@@ -645,6 +748,48 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     child: const Icon(Icons.keyboard_arrow_down, size: 20),
                   ),
                 ],
+              ),
+            ),
+          if (_userScrolledUp && _newContentLines > 0)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 150,
+              child: Center(
+                child: Material(
+                  color: Theme.of(context).colorScheme.primary,
+                  borderRadius: BorderRadius.circular(20),
+                  elevation: 3,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(20),
+                    onTap: _scrollToBottomAndReset,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.arrow_downward,
+                            size: 16,
+                            color: Theme.of(context).colorScheme.onPrimary,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            '$_newContentLines 行新内容',
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.onPrimary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           if (_fullScreenInput)
@@ -744,8 +889,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // reverse 列表：屏幕位置 dy = viewportBottom - H + pixels，
     // 故把某条滚到视口顶部所需 pixels 增量 = viewportTop - 当前 dy。
     final position = _scrollController.position;
-    final targetPixels = (position.pixels - (target.value - viewportTop))
-        .clamp(0.0, position.maxScrollExtent);
+    final targetPixels = (position.pixels - (target.value - viewportTop)).clamp(
+      0.0,
+      position.maxScrollExtent,
+    );
     _scrollController.animateTo(
       targetPixels,
       duration: const Duration(milliseconds: 280),
@@ -776,7 +923,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         curve: Curves.easeOut,
       );
     }
-    if (mounted) setState(() => _userScrolledUp = false);
+    if (mounted) {
+      setState(() {
+        _userScrolledUp = false;
+        _newContentLines = 0;
+      });
+    }
   }
 
   Widget _buildErrorBanner() {
@@ -1030,10 +1182,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     if (isUser || message.isStreaming || displayText.isEmpty) {
       return SelectableText(
         showCursor ? '…' : displayText,
-        style: const TextStyle(
-          fontSize: 14,
-          height: 1.5,
-        ),
+        style: const TextStyle(fontSize: 14, height: 1.5),
       );
     }
 
@@ -1043,10 +1192,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       data: displayText,
       styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
         p: const TextStyle(fontSize: 14, height: 1.5),
-        code: const TextStyle(
-          fontSize: 13,
-          fontFamily: 'monospace',
-        ),
+        code: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
       ),
     );
   }
@@ -1121,7 +1267,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         Text(
                           '${tc.durationS!.toStringAsFixed(1)}s',
                           style: TextStyle(
-                              fontSize: 10, color: scheme.onSurfaceVariant),
+                            fontSize: 10,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ],
                       const Spacer(),
@@ -1203,10 +1351,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label,
-              style: TextStyle(
-                  fontSize: 10,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
           const SizedBox(height: 4),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 260),
@@ -1258,8 +1409,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     if (text.isEmpty) {
       return tc.status == 'error' ? '失败：无错误详情' : null;
     }
-    final lines =
-        text.split('\n').where((l) => l.trim().isNotEmpty).toList();
+    final lines = text.split('\n').where((l) => l.trim().isNotEmpty).toList();
     if (lines.isEmpty) return null;
     var first = lines.first.trim();
     if (first.length > 140) first = '${first.substring(0, 140)}…';
@@ -1415,7 +1565,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                       IconButton(
                         icon: const Icon(Icons.fullscreen),
                         tooltip: '全屏输入',
-                        onPressed: () => setState(() => _fullScreenInput = !_fullScreenInput),
+                        onPressed: () => setState(
+                          () => _fullScreenInput = !_fullScreenInput,
+                        ),
                       ),
                     IconButton(
                       icon: const Icon(Icons.send),
@@ -1480,17 +1632,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         child: AnimatedBuilder(
                           animation: _marqueeController,
                           builder: (context, child) => Transform.translate(
-                                                      offset: Offset(
-                                                          -(painter.width + 24) * _marqueeController.value,
-                                                          0),
+                            offset: Offset(
+                              -(painter.width + 24) * _marqueeController.value,
+                              0,
+                            ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(_currentModel,
-                                    style: const TextStyle(fontSize: 11.5)),
+                                Text(
+                                  _currentModel,
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
                                 const SizedBox(width: 24),
-                                Text(_currentModel,
-                                    style: const TextStyle(fontSize: 11.5)),
+                                Text(
+                                  _currentModel,
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
                               ],
                             ),
                           ),
@@ -1515,13 +1672,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final color = connected
         ? Colors.green
         : manager.isReconnecting
-            ? Colors.orange
-            : Colors.red;
+        ? Colors.orange
+        : Colors.red;
     final text = connected
         ? (latencyMs != null ? '${latencyMs}ms' : '…')
         : manager.isReconnecting
-            ? '重连中'
-            : '离线';
+        ? '重连中'
+        : '离线';
     return _StatPill(
       color: color,
       icon: Icons.circle,
@@ -1537,10 +1694,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final color = hit == null
         ? Colors.grey
         : hit >= 50
-            ? Colors.green
-            : hit >= 20
-                ? Colors.orange
-                : Colors.red;
+        ? Colors.green
+        : hit >= 20
+        ? Colors.orange
+        : Colors.red;
     return SizedBox(
       width: double.infinity,
       child: _StatPill(
@@ -1559,7 +1716,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return SizedBox(
       width: double.infinity,
       child: _StatPill(
-        color: tps == null ? Colors.grey : Theme.of(context).colorScheme.primary,
+        color: tps == null
+            ? Colors.grey
+            : Theme.of(context).colorScheme.primary,
         icon: Icons.speed,
         iconSize: 10,
         text: tps == null
@@ -1593,10 +1752,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final color = pct == null
         ? Colors.grey
         : pct >= 80
-            ? Colors.red
-            : pct >= 50
-                ? Colors.orange
-                : Theme.of(context).colorScheme.primary;
+        ? Colors.red
+        : pct >= 50
+        ? Colors.orange
+        : Theme.of(context).colorScheme.primary;
     final tooltip = (used != null && total != null)
         ? '上下文水位 ${_fmtK(used)} / ${_fmtK(total)} tokens'
         : '上下文水位';
@@ -1701,9 +1860,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       return;
     }
     final m = _messages[index];
-    final empty = m.text.isEmpty &&
-        (m.reasoning?.isEmpty ?? true) &&
-        m.toolCalls.isEmpty;
+    final empty =
+        m.text.isEmpty && (m.reasoning?.isEmpty ?? true) && m.toolCalls.isEmpty;
     if (empty) {
       _messages.removeAt(index);
     } else {
@@ -1758,11 +1916,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             _messages[_streamingIndex!].text.isEmpty) {
           // 复用已有空占位
         } else {
-          _messages.add(const ChatMessage(
-            role: 'assistant',
-            text: '',
-            isStreaming: true,
-          ));
+          _messages.add(
+            const ChatMessage(role: 'assistant', text: '', isStreaming: true),
+          );
           _streamingIndex = _messages.length - 1;
         }
       });
@@ -1810,12 +1966,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             isStreaming: true,
           );
         } else {
-          _messages.add(ChatMessage(
-            role: 'assistant',
-            text: '',
-            reasoning: delta,
-            isStreaming: true,
-          ));
+          _messages.add(
+            ChatMessage(
+              role: 'assistant',
+              text: '',
+              reasoning: delta,
+              isStreaming: true,
+            ),
+          );
           _streamingIndex = _messages.length - 1;
         }
       });
@@ -1836,11 +1994,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             isStreaming: false,
           );
         } else {
-          _messages.add(ChatMessage(
-            role: 'assistant',
-            text: '',
-            reasoning: text,
-          ));
+          _messages.add(
+            ChatMessage(role: 'assistant', text: '', reasoning: text),
+          );
           _streamingIndex = _messages.length - 1;
         }
       });
@@ -1859,14 +2015,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           name: name,
           args: payload['args'],
           argsText: payload['args_text']?.toString(),
-          summary:
-              (payload['context'] ?? payload['summary'])?.toString(),
+          summary: (payload['context'] ?? payload['summary'])?.toString(),
           status: 'running',
         );
         final existing = _toolMessageIndex(toolId);
         if (existing >= 0) {
-          _messages[existing] =
-              _messages[existing].copyWith(toolCalls: [toolCall]);
+          _messages[existing] = _messages[existing].copyWith(
+            toolCalls: [toolCall],
+          );
         } else {
           _closeStreamingSegment();
           _messages.add(ChatMessage(role: 'tool', toolCalls: [toolCall]));
@@ -1884,9 +2040,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         final index = _toolMessageIndex(toolId);
         if (index < 0) return;
         final tc = _messages[index].toolCalls.first;
-        _messages[index] = _messages[index].copyWith(toolCalls: [
-          tc.copyWith(status: 'running', args: payload['args'] ?? tc.args),
-        ]);
+        _messages[index] = _messages[index].copyWith(
+          toolCalls: [
+            tc.copyWith(status: 'running', args: payload['args'] ?? tc.args),
+          ],
+        );
       });
       unawaited(_writeMsgCache());
     } else if (eventType == 'tool.complete') {
@@ -1899,18 +2057,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         final index = _toolMessageIndex(toolId);
         if (index < 0) return;
         final tc = _messages[index].toolCalls.first;
-        _messages[index] = _messages[index].copyWith(toolCalls: [
-          tc.copyWith(
-            status: (payload['status']?.toString() ?? 'complete'),
-            result: payload['result'],
-            summary: (payload['context'] ?? payload['summary'])?.toString() ??
-                tc.summary,
-            resultText:
-                (payload['result_text'] ?? payload['content'])?.toString(),
-            durationS: _toDouble(payload['duration_s']),
-            imagePath: payload['image_path']?.toString(),
-          ),
-        ]);
+        _messages[index] = _messages[index].copyWith(
+          toolCalls: [
+            tc.copyWith(
+              status: (payload['status']?.toString() ?? 'complete'),
+              result: payload['result'],
+              summary:
+                  (payload['context'] ?? payload['summary'])?.toString() ??
+                  tc.summary,
+              resultText: (payload['result_text'] ?? payload['content'])
+                  ?.toString(),
+              durationS: _toDouble(payload['duration_s']),
+              imagePath: payload['image_path']?.toString(),
+            ),
+          ],
+        );
       });
       unawaited(_writeMsgCache());
     } else if (eventType == 'message.interim') {
@@ -1920,11 +2081,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
       if (!mounted) return;
       setState(() {
-        _messages.add(ChatMessage(
-          role: 'assistant',
-          text: text,
-          isStreaming: false,
-        ));
+        _messages.add(
+          ChatMessage(role: 'assistant', text: text, isStreaming: false),
+        );
         _streamingIndex = null;
       });
       unawaited(_writeMsgCache());
@@ -1947,13 +2106,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             status: status,
           );
         } else {
-          _messages.add(ChatMessage(
-            role: 'assistant',
-            text: completeText ?? '',
-            reasoning: reasoning,
-            isStreaming: false,
-            status: status,
-          ));
+          _messages.add(
+            ChatMessage(
+              role: 'assistant',
+              text: completeText ?? '',
+              reasoning: reasoning,
+              isStreaming: false,
+              status: status,
+            ),
+          );
         }
         _streamingIndex = null;
       });
@@ -1975,23 +2136,29 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final contextTokens = contextUsed ?? _toInt(pick('context_tokens'));
 
     // TPS：优先 avg_tps，回退 tokens_per_s
-    final tokensPerSec = _toDouble(pick('avg_tps')) ?? _toDouble(pick('tokens_per_s'));
+    final tokensPerSec =
+        _toDouble(pick('avg_tps')) ?? _toDouble(pick('tokens_per_s'));
 
     // 缓存命中率：优先 cache_hit_pct，否则沿用原有 cache_read/prompt 计算
-    final cacheHitPct = _toDouble(pick('cache_hit_pct')) ??
+    final cacheHitPct =
+        _toDouble(pick('cache_hit_pct')) ??
         (_toInt(pick('cache_read_tokens')) != null &&
                 _toInt(pick('last_prompt_tokens')) != null &&
                 _toInt(pick('last_prompt_tokens'))! > 0
             ? (_toInt(pick('cache_read_tokens'))! /
-                _toInt(pick('last_prompt_tokens'))!) *
-                100
+                      _toInt(pick('last_prompt_tokens'))!) *
+                  100
             : null);
 
     if (!mounted) return;
     setState(() {
-      if (tokensPerSec != null && tokensPerSec > 0) _tokensPerSec = tokensPerSec;
+      if (tokensPerSec != null && tokensPerSec > 0) {
+        _tokensPerSec = tokensPerSec;
+      }
       if (contextTokens != null) _contextTokens = contextTokens;
-      if (contextLength != null && contextLength > 0) _contextLength = contextLength;
+      if (contextLength != null && contextLength > 0) {
+        _contextLength = contextLength;
+      }
       if (cacheHitPct != null) _cacheHitPct = cacheHitPct;
     });
     // 保存统计值，下次进入会话先显示历史数据。
@@ -2009,8 +2176,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       final input = _toInt(row['input_tokens']);
       if (cacheRead != null && input != null && cacheRead + input > 0) {
         if (!mounted) return;
-        setState(() =>
-            _cacheHitPct = (cacheRead / (cacheRead + input)) * 100);
+        setState(() => _cacheHitPct = (cacheRead / (cacheRead + input)) * 100);
       }
     } catch (_) {
       // 统计是附加信息，拿不到就等 session.usage 事件，不打扰主流程。
@@ -2032,8 +2198,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   void _scrollToBottom({bool force = false}) {
-    // 用户手动向上滚动后，停止对新增事件的自动滚动（历史加载/点击按钮时强制滚动）。
-    if (_userScrolledUp && !force) return;
+    // 用户手动向上滚动后，停止对新增事件的自动滚动（历史加载/点击按钮时强制滚动），
+    // 改为累加“底部中间 N 行新内容”提示数字，便于阅读时不被打断。
+    if (_userScrolledUp && !force) {
+      final total = _contentLineTotal();
+      final added = total - _linesAtScrollUp;
+      if (added > 0 && added != _newContentLines) {
+        setState(() => _newContentLines = added);
+      }
+      return;
+    }
     // reverse 列表底部即 offset 0；postFrame 等 ListView 完成重建。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
@@ -2045,9 +2219,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   Future<void> _resume() async {
     if (mounted) setState(() => _loading = true);
     try {
-      final result = await ref.read(connectionProvider).resumeSession(
-            widget.sessionId,
-          );
+      final result = await ref
+          .read(connectionProvider)
+          .resumeSession(widget.sessionId);
       // resume 返回短 session_id，用于 submitPrompt
       final shortSessionId = result['session_id']?.toString();
       if (shortSessionId != null && shortSessionId.isNotEmpty) {
@@ -2062,7 +2236,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       final messages = _parseMessages(rawMessages);
       if (!mounted) return;
       setState(() {
-        if (_sessionTitle.isEmpty && infoTitle != null && infoTitle.isNotEmpty) {
+        if (_sessionTitle.isEmpty &&
+            infoTitle != null &&
+            infoTitle.isNotEmpty) {
           _sessionTitle = infoTitle;
         }
         if (infoModel != null && infoModel.isNotEmpty) {
@@ -2154,7 +2330,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     setState(() {
       _messages.add(ChatMessage(role: 'user', text: text));
       // 先放一个空的助手消息，后续 delta 事件会持续追加到这里。
-      _messages.add(const ChatMessage(role: 'assistant', text: '', isStreaming: true));
+      _messages.add(
+        const ChatMessage(role: 'assistant', text: '', isStreaming: true),
+      );
       _streamingIndex = _messages.length - 1;
       _sending = true;
       _error = null;
@@ -2196,13 +2374,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   static List<ChatMessage> _parseMessages(dynamic raw) {
     if (raw is List) {
       return raw
-          .map((item) => item is String
-              ? ChatMessage(role: 'assistant', text: item)
-              : _parseResumeEntry(_asMap(item)))
-          .where((m) =>
-              m.text.isNotEmpty ||
-              (m.reasoning?.isNotEmpty ?? false) ||
-              m.toolCalls.isNotEmpty)
+          .map(
+            (item) => item is String
+                ? ChatMessage(role: 'assistant', text: item)
+                : _parseResumeEntry(_asMap(item)),
+          )
+          .where(
+            (m) =>
+                m.text.isNotEmpty ||
+                (m.reasoning?.isNotEmpty ?? false) ||
+                m.toolCalls.isNotEmpty,
+          )
           .toList();
     }
     if (raw is Map) {
@@ -2238,8 +2420,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return ChatMessage(
       role: role,
       text: _extractText(map) ?? '',
-      reasoning:
-          (map['reasoning'] ?? map['reasoning_content'])?.toString(),
+      reasoning: (map['reasoning'] ?? map['reasoning_content'])?.toString(),
     );
   }
 
@@ -2355,8 +2536,10 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('选择模型',
-                        style: TextStyle(fontWeight: FontWeight.bold)),
+                    const Text(
+                      '选择模型',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
                     const SizedBox(height: 12),
                     TextField(
                       controller: _filterController,
