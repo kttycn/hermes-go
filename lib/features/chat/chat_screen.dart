@@ -2219,6 +2219,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       if (added > 0 && added != _newContentLines) {
         setState(() => _newContentLines = added);
       }
+      // 阅读位置锚定：reverse 列表底部内容增长（流式 delta 追加/新消息插入）
+      // 会把上方可见内容整体向上推，导致视口被拖向新内容。这里记录本帧前
+      // 的 maxScrollExtent，帧后按内容增量把 scroll offset 等量回滚，
+      // 使可见内容保持不动，真正做到“非底部追加内容不滚动”。
+      if (_scrollController.hasClients) {
+        final position = _scrollController.position;
+        final oldPixels = position.pixels;
+        final oldMax = position.maxScrollExtent;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_scrollController.hasClients) return;
+          final newMax = _scrollController.position.maxScrollExtent;
+          final delta = newMax - oldMax;
+          if (delta > 0.5) {
+            _scrollController.jumpTo((oldPixels + delta).clamp(0.0, newMax));
+          }
+        });
+      }
       return;
     }
     // reverse 列表底部即 offset 0；postFrame 等 ListView 完成重建。
