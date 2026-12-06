@@ -266,6 +266,35 @@ class ConnectionManager extends ChangeNotifier {
         : '置顶同步失败：网关与 API Server 均拒绝写入，请检查 API Server 密钥是否正确');
   }
 
+  /// 设置会话标题并同步到服务端（Desktop 同源 state.db）。
+  ///
+  /// 与 [setSessionPinned] 同构：优先走 API Server（8642，Bearer apiKey），
+  /// 失败回退 Dashboard 网关 PATCH /api/sessions/{id}。两条都失败才抛错。
+  Future<void> setSessionTitle(String sessionId, String title) async {
+    final config = _config;
+    if (config == null || _cookieHeader == null) {
+      throw StateError('未连接');
+    }
+    final apiKey = config.apiKey ?? '';
+    if (apiKey.isNotEmpty) {
+      try {
+        await patchSessionHTTP(sessionId, title: title);
+        return;
+      } catch (_) {
+        // 密钥无效或 8642 不可达，回退到网关
+      }
+    }
+    try {
+      await patchSession(sessionId, title: title);
+      return;
+    } catch (_) {
+      // 两条通道都失败
+    }
+    throw StateError(apiKey.isEmpty
+        ? '改名同步失败：当前网关不支持写入。请在「编辑连接」里填写 API Server 密钥（主机 .env 中的 API_SERVER_KEY）'
+        : '改名同步失败：网关与 API Server 均拒绝写入，请检查 API Server 密钥是否正确');
+  }
+
   Future<Map<String, dynamic>> createSession({String? title}) async {
     final result = await rpc.rpc('session.create', params: {
       if (title != null && title.isNotEmpty) 'title': title,

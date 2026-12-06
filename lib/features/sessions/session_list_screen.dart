@@ -93,6 +93,16 @@ class SessionMetaNotifier extends StateNotifier<SessionMeta> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_archivedKey, jsonEncode(archived.toList()));
   }
+
+  /// 清除本地自定义名称：改名已写入服务端后调用，避免本地遗留旧名覆盖服务端标题。
+  Future<void> clearCustomName(String sessionId) async {
+    final names = Map<String, String>.from(state.customNames);
+    if (!names.containsKey(sessionId)) return;
+    names.remove(sessionId);
+    state = state.copyWith(names: names);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_namesKey, jsonEncode(names));
+  }
 }
 
 class PinnedSessionsNotifier extends StateNotifier<Set<String>> {
@@ -454,11 +464,13 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
       dynamic session, String sessionId, bool isPinned, SessionMeta sessionMeta) {
     final serverTitle = _metaById[sessionId]?['title'];
     final customName = sessionMeta.customNames[sessionId];
-    // 自定义名称（用户长按修改）优先于服务端标题，确保重命名后立即生效。
-    final displayTitle = (customName != null && customName.isNotEmpty)
-        ? customName
-        : ((serverTitle != null && serverTitle.toString().isNotEmpty)
-            ? serverTitle.toString()
+    // 显示优先级：服务端 title > 本地 customName > 会话自带标题。
+    // 改名现已写入服务端，服务端标题是真相来源；本地 customName 仅作离线兜底，
+    // 若仍让本地旧名优先，会盖住 Desktop 端的新名字。
+    final displayTitle = (serverTitle != null && serverTitle.toString().trim().isNotEmpty)
+        ? serverTitle.toString()
+        : ((customName != null && customName.isNotEmpty)
+            ? customName
             : _sessionTitle(session));
     final tile = Container(
       // 置顶底色改为主题感知的极淡主色薄雾，避免深色主题下出现刺眼米黄色块。
@@ -532,8 +544,7 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         return ok ?? false;
       },
       onDismissed: (_) async {
-        // 运行中的 0.23.x 网关 PATCH /api/sessions 返回 500，服务端写入不可用；
-        // 归档先存本地（与上一轮一致），待网关升级后可改走 patchSession 同步。
+        // 归档仍为本地状态（不在本次范围）；改名已改走服务端写入，见 _renameSession。
         await ref.read(sessionMetaProvider.notifier).archive(sessionId);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -574,6 +585,40 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
     }
   }
 
+  /// 改名：乐观更新列表显示，写服务端（Desktop 同源），失败回滚并提示。
+  Future<void> _renameSession(String sessionId, String name) async {
+    final manager = ref.read(connectionProvider);
+    final oldMeta = _metaById[sessionId];
+    setState(() {
+      final meta = Map<String, dynamic>.from(oldMeta ?? <String, dynamic>{});
+      meta['title'] = name;
+      _metaById[sessionId] = meta;
+    });
+    try {
+      if (!manager.isConnected) throw StateError('未连接');
+      await manager.setSessionTitle(sessionId, name);
+      // 服务端已生效：清掉本地旧自定义名，避免旧名覆盖服务端标题。
+      ref.read(sessionMetaProvider.notifier).clearCustomName(sessionId);
+      await _loadSessions();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('会话名称已同步到 Desktop')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        if (oldMeta != null) {
+          _metaById[sessionId] = oldMeta;
+        } else {
+          _metaById.remove(sessionId);
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$e')),
+      );
+    }
+  }
+
   void _showRenameDialog(String sessionId, String currentTitle) {
     final controller = TextEditingController(text: currentTitle);
     showDialog(
@@ -588,12 +633,13 @@ class _SessionListScreenState extends ConsumerState<SessionListScreen>
         actions: [
           TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('取消')),
           TextButton(
-            onPressed: () {
+            onPressed: () async {
               final name = controller.text.trim();
-              if (name.isNotEmpty) {
-                ref.read(sessionMetaProvider.notifier).rename(sessionId, name);
-              }
+              // 先关闭对话框再发起写入，避免 await 期间 ctx 失效。
               Navigator.of(ctx).pop();
+              if (name.isNotEmpty) {
+                await _renameSession(sessionId, name);
+              }
             },
             child: const Text('保存'),
           ),
