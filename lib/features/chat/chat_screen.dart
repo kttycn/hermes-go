@@ -288,6 +288,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// 用户离开底部那一刻的内容总行数基准，用于计算新增行数。
   int _linesAtScrollUp = 0;
 
+  /// 程序化滚动到底部（点击提示条/箭头/加载历史）进行中：
+  /// 此期间忽略 _onScroll，避免动画中途又把状态切回“离开底部”。
+  bool _scrollingToBottom = false;
+
   /// 全屏输入模式（全屏输入按钮点开后全屏编辑，点击返回）
   bool _fullScreenInput = false;
 
@@ -627,6 +631,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
+    // 程序化滚动到底部进行中：忽略本帧回调，避免动画中途误判为“离开底部”。
+    if (_scrollingToBottom) return;
     final pixels = _scrollController.position.pixels;
     // reverse 列表：pixels == 0 即最底部；向上滚动 pixels 增大。
     final atBottom = pixels <= 100;
@@ -754,7 +760,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             Positioned(
               left: 0,
               right: 0,
-              bottom: 150,
+              bottom: 210,
               child: Center(
                 child: Material(
                   color: Theme.of(context).colorScheme.primary,
@@ -916,18 +922,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   /// 双击向下箭头：直接滚动到底部
   void _scrollToBottomAndReset() {
-    if (_scrollController.hasClients) {
-      _scrollController.animateTo(
-        0,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOut,
-      );
-    }
     if (mounted) {
       setState(() {
         _userScrolledUp = false;
         _newContentLines = 0;
       });
+    }
+    if (_scrollController.hasClients) {
+      _scrollingToBottom = true;
+      _scrollController
+          .animateTo(
+            0,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeOut,
+          )
+          .then((_) {
+            if (mounted) setState(() => _scrollingToBottom = false);
+          });
+    } else {
+      _scrollingToBottom = false;
     }
   }
 
