@@ -275,6 +275,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// session.list 返回长 ID (如 local-acd7da52...)，但 resume 返回短 ID (如 60ece405)
   String? _submitSessionId;
 
+  /// 进入会话时那次 resume 的 future：发送前要先等它拿到短 submit id。
+  Future<void>? _resumeFuture;
+
   /// 会话标题：来自路由 extra、resume info.title 或 session 列表
   String _sessionTitle = '';
 
@@ -401,9 +404,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _resolveConnectionId();
     _restoreDraft();
     unawaited(_restoreUsageCache());
-    Future.microtask(() async {
+    _resumeFuture = Future.microtask(() async {
       await _restoreMsgCache();
-      _resume();
+      await _resume();
     });
   }
 
@@ -1865,9 +1868,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _showToast('尚未连接，无法切换模型');
       return;
     }
-    final sessionId = _submitSessionId ?? widget.sessionId;
     try {
-      await manager.submitPrompt(sessionId, '/model $model');
+      await _submitWithRecovery('/model $model');
       if (!mounted) return;
       setState(() {
         _currentModel = model;
@@ -2336,6 +2338,79 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
+  /// 是否是“需要重新 resume 才能恢复”的 JSON-RPC 错误：
+  /// 4001 session not found（长 id / 会话已失效）或 4001 permission_denied（重连后未订阅）。
+  static bool _needsResumeRetry(Object error) {
+    final text = error is Map
+        ? '${error['code']} ${error['message']} ${error['data']}'
+        : error.toString();
+    if (!text.contains('4001')) return false;
+    return text.contains('session not found') ||
+        text.contains('not_found') ||
+        text.contains('permission_denied');
+  }
+
+  /// JSON-RPC 错误对象转成可读文案（Map 直接插值会显示成 {code: ...}）。
+  static String _errorText(Object error) {
+    if (error is Map) {
+      final message = error['message']?.toString();
+      final code = error['code']?.toString();
+      if (message != null && message.isNotEmpty) {
+        return code == null ? message : '$message（$code）';
+      }
+    }
+    return error.toString();
+  }
+
+  /// 只重新解析 submit 用的短 session_id，不改动消息列表、不动 loading 状态。
+  Future<bool> _refreshSubmitSessionId() async {
+    try {
+      final result = await ref
+          .read(connectionProvider)
+          .resumeSession(widget.sessionId);
+      final short = result['session_id']?.toString();
+      if (short != null && short.isNotEmpty) {
+        _submitSessionId = short;
+        return true;
+      }
+    } catch (_) {
+      // 解析失败交给调用方决定是否重试/报错。
+    }
+    return false;
+  }
+
+  /// 发送前等待进入会话时那次 resume 完成，最多等 [timeout]，
+  /// 避免历史很长时 resume 未完成就用长 id 提交导致 4001。
+  Future<void> _awaitResumeReady({
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    if (_submitSessionId != null) return;
+    final pending = _resumeFuture;
+    if (pending == null) return;
+    try {
+      await pending.timeout(timeout);
+    } catch (_) {
+      // 超时或 resume 抛错都继续走：下面还会做一次 4001 重试兜底。
+    }
+  }
+
+  /// 统一提交入口：先确保短 id 就绪；拿到 4001 时重新解析短 id 并重试一次。
+  Future<void> _submitWithRecovery(String text) async {
+    await _awaitResumeReady();
+    final manager = ref.read(connectionProvider);
+    final firstId = _submitSessionId ?? widget.sessionId;
+    try {
+      await manager.submitPrompt(firstId, text);
+      return;
+    } catch (e) {
+      if (!_needsResumeRetry(e)) rethrow;
+      final refreshed = await _refreshSubmitSessionId();
+      final retryId = _submitSessionId ?? widget.sessionId;
+      if (!refreshed || retryId == firstId) rethrow;
+      await manager.submitPrompt(retryId, text);
+    }
+  }
+
   /// 上一条历史：↑ / 顶部箭头。首次进入历史时把当前草稿暂存。
   void _historyUp() {
     if (_inputHistory.isEmpty) return;
@@ -2409,11 +2484,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     });
 
     try {
-      // 使用 resume 返回的短 ID，否则回退到 widget.sessionId
-      final sessionId = _submitSessionId ?? widget.sessionId;
-      await manager.submitPrompt(sessionId, text);
+      await _submitWithRecovery(text);
     } catch (e) {
-      _setError('发送失败: $e');
+      _setError(
+        _needsResumeRetry(e)
+            ? '发送失败：会话不存在或已失效（4001），请返回列表刷新后重试'
+            : '发送失败: ${_errorText(e)}',
+      );
     } finally {
       if (mounted) setState(() => _sending = false);
       // 发送后输入框置空，草稿已持久化清空。
