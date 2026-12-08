@@ -59,14 +59,34 @@ class SavedConnectionsNotifier extends StateNotifier<List<SavedConnection>> {
   Future<void> updateOnlineStatus(String id, bool isOnline, {int? latencyMs}) async {
     final index = state.indexWhere((c) => c.id == id);
     if (index < 0) return;
-    
+
     final updatedList = List<SavedConnection>.from(state);
-    updatedList[index] = updatedList[index]
-        .copyWith(isOnline: isOnline, latencyMs: isOnline ? latencyMs : null);
+    final target = updatedList[index];
+    // 探测结果落库前先按新状态计算连接模式，与在线状态一同保存。
+    final mode = _connectionMode(
+      target.copyWith(isOnline: isOnline, latencyMs: isOnline ? latencyMs : null),
+    );
+    updatedList[index] = target.copyWith(
+      isOnline: isOnline,
+      latencyMs: isOnline ? latencyMs : null,
+      mode: mode,
+    );
     state = updatedList;
-    
+
     // 异步保存到持久化存储
     await ConnectionRepository.saveAll(state);
+  }
+
+  /// 根据连接类型和在线状态计算显示模式。
+  /// 局域网固定 LAN；Tailscale 按延迟推断（<100ms 视为直连，否则中继）。
+  static String _connectionMode(SavedConnection c) {
+    if (!c.isOnline) return 'OFFLINE';
+    if (c.isTailscale) {
+      final latency = c.latencyMs;
+      if (latency != null && latency < 100) return 'DIRECT';
+      return 'RELAY';
+    }
+    return 'LAN';
   }
 
   Future<void> refreshOnlineStatus() async {
@@ -590,6 +610,7 @@ class _ConnectionCard extends StatelessWidget {
                 _OnlineBadge(
                   isOnline: connection.isOnline,
                   latencyMs: connection.latencyMs,
+                  mode: connection.mode,
                 ),
               ],
             ),
@@ -722,14 +743,18 @@ class _ConnectionCard extends StatelessWidget {
 class _OnlineBadge extends StatelessWidget {
   final bool isOnline;
   final int? latencyMs;
+  /// 当前连接模式（LAN / DIRECT / RELAY / OFFLINE / UNKNOWN），未知时显示 UNKNOWN。
+  final String? mode;
 
   const _OnlineBadge({
     required this.isOnline,
     this.latencyMs,
+    this.mode,
   });
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
@@ -750,14 +775,29 @@ class _OnlineBadge extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          Text(
-            isOnline
-                ? (latencyMs != null ? '${latencyMs}ms' : '在线')
-                : '离线',
-            style: TextStyle(
-              fontSize: 12,
-              color: isOnline ? Colors.green.shade300 : Colors.grey.shade400,
-            ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                isOnline
+                    ? (latencyMs != null ? '${latencyMs}ms' : '在线')
+                    : '离线',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: isOnline ? Colors.green.shade300 : Colors.grey.shade400,
+                ),
+              ),
+              const SizedBox(height: 1),
+              Text(
+                mode ?? 'UNKNOWN',
+                style: TextStyle(
+                  fontSize: 10,
+                  color: colorScheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
           ),
         ],
       ),

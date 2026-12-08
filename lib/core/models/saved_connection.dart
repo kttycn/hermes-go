@@ -17,6 +17,8 @@ class SavedConnection {
   final bool isOnline;
   /// 在线时延（毫秒），null 表示未知
   final int? latencyMs;
+  /// 当前连接模式（LAN / DIRECT / RELAY / OFFLINE / UNKNOWN）
+  final String? mode;
 
   const SavedConnection({
     required this.id,
@@ -28,6 +30,7 @@ class SavedConnection {
     this.apiKey = '',
     this.isOnline = false,
     this.latencyMs,
+    this.mode,
   });
 
   /// 转换为 ConnectionConfig 用于实际连接
@@ -51,6 +54,7 @@ class SavedConnection {
         'apiKey': apiKey,
         'isOnline': isOnline,
         'latencyMs': latencyMs,
+        'mode': mode,
       };
 
   factory SavedConnection.fromJson(Map<String, dynamic> json) => SavedConnection(
@@ -63,6 +67,7 @@ class SavedConnection {
         apiKey: json['apiKey'] as String? ?? '',
         isOnline: json['isOnline'] as bool? ?? false,
         latencyMs: json['latencyMs'] as int?,
+        mode: json['mode'] as String?,
       );
 
   /// 创建副本，允许更新部分字段
@@ -76,6 +81,7 @@ class SavedConnection {
     String? apiKey,
     bool? isOnline,
     int? latencyMs,
+    String? mode,
   }) =>
       SavedConnection(
         id: id ?? this.id,
@@ -87,10 +93,14 @@ class SavedConnection {
         apiKey: apiKey ?? this.apiKey,
         isOnline: isOnline ?? this.isOnline,
         latencyMs: latencyMs ?? this.latencyMs,
+        mode: mode ?? this.mode,
       );
 
   bool get isValid =>
       host.isNotEmpty && username.isNotEmpty && password.isNotEmpty;
+
+  /// 判断是否为 Tailscale 连接（host 以 "100." 开头即 Tailscale CGNAT 段）
+  bool get isTailscale => host.startsWith('100.');
 }
 
 /// 连接仓库，管理保存的连接列表
