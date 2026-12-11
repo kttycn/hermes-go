@@ -52,11 +52,95 @@ class ConnectionManager extends ChangeNotifier {
     _config = config;
     lastError = null;
 
+    // === 1.0.0 协议适配：模式检测与登录流程 ===
+    // 检测是否为 loopback 模式：
+    // - host 为 127.0.0.1 或 localhost 视为 loopback
+    // - loopback 模式下：优先使用已保存的 cookie，无需重复登录
+    // - non-loopback 模式：必须先登录获取 cookie
+    final isLoopback = config.host == '127.0.0.1' || config.host == 'localhost';
+
+    // 对所有模式：确保配置已保存
     try {
       await ConnectionConfig.save(config);
     } catch (_) {
       // 保存失败不应阻断本次连接。
     }
+
+    // 非 loopback 模式：必须登录
+    if (!isLoopback) {
+      if (!config.isValid) {
+        lastError = '请填写完整的主机、用户名和密码';
+        _setConnected(false);
+        return false;
+      }
+      // 执行登录
+      try {
+        final loginResp = await _dio.post(
+          '${config.baseUrl}/auth/password-login',
+          data: {
+            'provider': 'basic',
+            'username': config.username,
+            'password': config.password,
+          },
+          options: Options(contentType: 'application/json'),
+        );
+        if (loginResp.statusCode != 200) {
+          lastError = '登录失败 (${loginResp.statusCode})';
+          _setConnected(false);
+          return false;
+        }
+        // 提取并保存 cookie header，供后续 _connectWithConfig 使用
+        final cookies = loginResp.headers['set-cookie'];
+        _cookieHeader = cookies == null ? '' : cookies.join('; ');
+        // cookie 会自动保存在 Dio 的 BaseOptions 中，
+        // 后续请求会自动携带 cookie
+      } catch (e) {
+        lastError = _friendlyError(e, config);
+        _setConnected(false);
+        if (!_manualDisconnect && !_disposed) _scheduleReconnect();
+        return false;
+      }
+    }
+    // loopback 模式：检查是否已有有效的 cookie（通过 _cookieHeader 成员变量）
+    // _cookieHeader 在首次 connect 时为 null，之后的 connect 调用中会被保存
+    else {
+      // loopback 模式下：如果已有 cookie（_cookieHeader 不为 null 且不为空），则跳过登录
+      // 否则，执行登录
+      if (_cookieHeader == null || _cookieHeader!.isEmpty) {
+        if (!config.isValid) {
+          lastError = '请填写完整的主机、用户名和密码';
+          _setConnected(false);
+          return false;
+        }
+        // 执行登录
+        try {
+          final loginResp = await _dio.post(
+            '${config.baseUrl}/auth/password-login',
+            data: {
+              'provider': 'basic',
+              'username': config.username,
+              'password': config.password,
+            },
+            options: Options(contentType: 'application/json'),
+          );
+          if (loginResp.statusCode != 200) {
+            lastError = '登录失败 (${loginResp.statusCode})';
+            _setConnected(false);
+            return false;
+          }
+          // 提取并保存 cookie header，供后续 _connectWithConfig 使用
+          final cookies = loginResp.headers['set-cookie'];
+          _cookieHeader = cookies == null ? '' : cookies.join('; ');
+        } catch (e) {
+          lastError = _friendlyError(e, config);
+          _setConnected(false);
+          if (!_manualDisconnect && !_disposed) _scheduleReconnect();
+          return false;
+        }
+      }
+      // 有保存的 cookie：跳过登录，直接使用现有 _cookieHeader
+    }
+    // === 1.0.0 协议适配结束 ===
 
     if (!config.isValid) {
       lastError = '请填写完整的主机、用户名和密码';
@@ -333,27 +417,13 @@ class ConnectionManager extends ChangeNotifier {
       // 重连前先彻底关闭旧 socket，避免旧的 onDone 事件干扰。
       rpc.disconnect();
 
-      final loginResp = await _dio.post(
-        '${config.baseUrl}/auth/password-login',
-        data: {
-          'provider': 'basic',
-          'username': config.username,
-          'password': config.password,
-        },
-        options: Options(contentType: 'application/json'),
-      );
-      if (loginResp.statusCode != 200) {
-        throw StateError('登录失败 (${loginResp.statusCode})');
-      }
-
-      final cookies = loginResp.headers['set-cookie'];
-      final cookieHeader = cookies == null ? '' : cookies.join('; ');
-      _cookieHeader = cookieHeader;
-
+      // === 1.0.0 协议适配：使用已有的 _cookieHeader 获取 WS ticket ===
+      // _cookieHeader 已在 connect() 中根据模式（loopback/non-loopback）设置
+      // 直接使用它来请求 WS ticket
       final ticketResp = await _dio.post(
         '${config.baseUrl}/api/auth/ws-ticket',
         options: Options(
-          headers: {'Cookie': cookieHeader},
+          headers: {'Cookie': _cookieHeader ?? ''},
           contentType: 'application/json',
         ),
       );
