@@ -226,9 +226,30 @@ class ConnectionManager extends ChangeNotifier {
   }
 
   Future<List<dynamic>> listSessions() async {
-    final result = _stringKeyMap(await rpc.rpc('session.list', params: {}));
-    final sessions = _asList(result['sessions']);
-    return sessions;
+    // 1.0.0 协议：WS `session.list` 默认 scope=live 只返回活跃会话（通常仅客户端自身连接
+    // 建立的那一个），无法展示全部历史会话。改用 REST `/api/sessions`（与 Desktop 侧边栏
+    // 同源）作为主数据源，返回全部已存储会话；REST 失败时回退 WS `session.list`。
+    final config = _config;
+    if (config == null || _cookieHeader == null) return const [];
+    try {
+      final resp = await _dio.get(
+        '${config.baseUrl}/api/sessions',
+        queryParameters: {'limit': 100},
+        options: Options(headers: {'Cookie': _cookieHeader}),
+      );
+      if (resp.statusCode != 200) {
+        throw StateError('读取会话列表失败 (${resp.statusCode})');
+      }
+      final data = _stringKeyMap(resp.data);
+      return _asList(data['sessions'] ?? data);
+    } catch (_) {
+      // REST 失败时回退 WS（仅返回活跃会话，可能不完整）。
+      final result = _stringKeyMap(await rpc.rpc('session.list', params: {
+        'scope': 'live',
+        'limit': 200,
+      }));
+      return _asList(result['sessions']);
+    }
   }
 
   String? _cookieHeader;
