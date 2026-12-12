@@ -1206,6 +1206,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   /// 普通文本气泡：优先显示 rendered，其次 text；流式中显示光标。
+  /// 普通文本气泡：优先显示 rendered，其次 text；流式中显示光标。
   /// assistant 历史内容按 Markdown 渲染（*、# 等与 Desktop 一致）；
   /// user 输入不解析 Markdown，保持原样可复制。
   Widget _buildTextBlock(ChatMessage message, int index) {
@@ -1342,6 +1343,66 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         const SnackBar(content: Text('未连接到服务器，无法打开文件')),
       );
       return;
+    }
+
+    // 检查 host 是否为模拟器内无法访问宿主机的 loopback 地址。
+    // Android 模拟器中 127.0.0.1 / localhost 指向模拟器自身，不是宿主机。
+    // 检测到 loopback host 时提示改用 10.0.2.2 或局域网 IP，否则 /api/fs/* 请求 404。
+    if (manager.isLoopbackHost) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 8),
+          content: Text(
+              '当前主机为 127.0.0.1，模拟器内无法访问宿主机。'
+              '请在设置中将主机改为 10.0.2.2（模拟器访问宿主机）'
+              '或宿主机局域网 IP（如 192.168.x.x），改好后重新连接。'),
+        ),
+      );
+      return;
+    }
+
+    // 确保有有效的 Cookie：如果 cookieHeader 为空且配置有效（host/username/password 非空），
+    // 尝试自动登录，确保 /api/fs/* 等有鉴权的 REST 调用能成功（返回 200 而非 401）。
+    if (manager.cookieHeader == null || manager.cookieHeader!.isEmpty) {
+      if (config.isValid) {
+        // 配置完整，尝试自动登录
+        try {
+          final loginResp = await manager.http.post(
+            '${config.baseUrl}/auth/password-login',
+            data: {
+              'provider': 'basic',
+              'username': config.username,
+              'password': config.password,
+            },
+            options: Options(contentType: 'application/json'),
+          );
+          if (loginResp.statusCode == 200) {
+            final cookies = loginResp.headers['set-cookie'];
+            manager.cookieHeader = cookies == null ? '' : cookies.join('; ');
+          } else {
+            // 登录失败，显示提示
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('登录失败，无法打开远程文件')),
+            );
+            return;
+          }
+        } catch (e) {
+          // 登录异常，显示提示
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('登录异常：$e')),
+          );
+          return;
+        }
+      } else {
+        // 配置不完整，显示明确引导
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+                '未连接到服务器，且未配置登录信息。请先在设置中配置主机、用户名和密码。'),
+          ),
+        );
+        return;
+      }
     }
 
     try {
@@ -1558,6 +1619,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   /// 下载文件：通过 Dio 携带 Cookie 下载到本地目录，完成后提供「打开/复制路径」快捷入口。
   Future<void> _downloadFile(String path, String name, String baseUrl, ConnectionManager manager) async {
+    // 模拟器内 127.0.0.1 指向模拟器自身，下载请求打不到宿主机。
+    if (manager.isLoopbackHost) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 8),
+          content: Text(
+              '当前主机为 127.0.0.1，模拟器内无法访问宿主机。'
+              '请在设置中将主机改为 10.0.2.2（模拟器访问宿主机）'
+              '或宿主机局域网 IP（如 192.168.x.x），改好后重新连接。'),
+        ),
+      );
+      return;
+    }
+
+    // 确保登录 Cookie 有效，否则 /api/fs/download 会返回 401。
+    if (manager.cookieHeader == null || manager.cookieHeader!.isEmpty) {
+      final ok = await manager.ensureAuthenticated();
+      if (!ok) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('登录已失效，请重新连接后再下载')),
+        );
+        return;
+      }
+    }
+
     try {
       final resp = await manager.http.get(
         '$baseUrl/api/fs/download',
@@ -1568,7 +1655,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           validateStatus: (s) => s != null && s >= 200 && s < 300,
         ),
       );
+      if (resp.statusCode == 401 || resp.statusCode == 403) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('登录已失效，请重新连接后再下载')),
+        );
+        return;
+      }
       if (resp.statusCode != 200 || resp.data is! List<int>) {
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('下载失败：服务器未返回文件数据')),
         );
@@ -1688,18 +1783,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       final result = await OpenFilex.open(filePath);
       if (result.type == ResultType.done) {
         // 成功打开，此处可选：可在 SnackBar 中告知
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('已用系统应用打开')),
-          );
-        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已用系统应用打开')),
+        );
       } else {
         // 未找到匹配应用
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('没有可以打开该文件的应用，已复制路径到剪贴板')),
-          );
-        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('没有可以打开该文件的应用，已复制路径到剪贴板')),
+        );
         // 始终尝试复制路径
         try {
           await Clipboard.setData(ClipboardData(text: filePath));
@@ -1707,11 +1798,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       }
     } catch (e) {
       // 任何异常一律通过 SnackBar 显示，防止静默失败
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('打开失败：$e')),
-        );
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('打开失败：$e')),
+      );
     }
   }
 

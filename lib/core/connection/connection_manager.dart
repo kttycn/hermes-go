@@ -33,6 +33,41 @@ class ConnectionManager extends ChangeNotifier {
   /// 登录后保存的 Cookie 头，供需要鉴权的 REST 调用（如 /api/fs/*）携带。
   String? get cookieHeader => _cookieHeader;
 
+  /// 设置 Cookie Header（由登录成功后调用，供外部自动登录场景使用）。
+  set cookieHeader(String? value) => _cookieHeader = value;
+
+  /// 确保已登录（有有效 Cookie）。如果没有 Cookie 且配置有效，自动登录。
+  /// 返回 true 表示已有可用 Cookie，false 表示无法获取。
+  Future<bool> ensureAuthenticated() async {
+    if (_cookieHeader != null && _cookieHeader!.isNotEmpty) return true;
+    final config = _config;
+    if (config == null || !config.isValid) return false;
+    try {
+      final loginResp = await _dio.post(
+        '${config.baseUrl}/auth/password-login',
+        data: {
+          'provider': 'basic',
+          'username': config.username,
+          'password': config.password,
+        },
+        options: Options(contentType: 'application/json'),
+      );
+      if (loginResp.statusCode == 200) {
+        final cookies = loginResp.headers['set-cookie'];
+        _cookieHeader = cookies == null ? '' : cookies.join('; ');
+        return _cookieHeader != null && _cookieHeader!.isNotEmpty;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// 检查当前配置的 host 是否为模拟器内无法访问宿主机的 loopback 地址。
+  /// Android 模拟器中 127.0.0.1 / localhost 指向模拟器自身，不是宿主机。
+  bool get isLoopbackHost {
+    final h = _config?.host ?? '';
+    return h == '127.0.0.1' || h == 'localhost' || h == '::1';
+  }
+
   ConnectionConfig? _config;
   bool _connected = false;
   bool _manualDisconnect = false;
