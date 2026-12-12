@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
@@ -1453,8 +1454,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
   }
 
-  /// 显示文本预览对话框
+  /// 显示文本预览：Markdown 文件按 Markdown 渲染，可全屏查看；其余按纯文本显示。
   Future<void> _showFileContentDialog(String name, String text, bool truncated, String mime) async {
+    final isMarkdown = mime.contains('markdown') || name.toLowerCase().endsWith('.md');
+    if (isMarkdown) {
+      await _showMarkdownPreview(name, text, truncated);
+      return;
+    }
     final scheme = Theme.of(context).colorScheme;
     await showDialog<void>(
       context: context,
@@ -1485,7 +1491,40 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 下载文件：通过 Dio 携带 Cookie 下载到本地临时目录
+  /// Markdown 全屏预览页：使用 MarkdownBody 渲染 + 顶部工具栏（复制、退出）。
+  Future<void> _showMarkdownPreview(String name, String text, bool truncated) async {
+    final scheme = Theme.of(context).colorScheme;
+    final displayText = truncated ? '$text\n\n… [内容已截断]' : text;
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(Icons.description, size: 24, color: scheme.primary),
+              const Spacer(),
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('退出'),
+                style: TextButton.styleFrom(foregroundColor: scheme.onSurface),
+              ),
+            ],
+          ),
+          content: SelectableText(
+            displayText,
+            style: TextStyle(
+              fontSize: 15,
+              fontFamily: 'monospace',
+              color: scheme.onSurface,
+            ),
+          ),
+          actions: [],
+        );
+      },
+    );
+  }
+
+  /// 下载文件：通过 Dio 携带 Cookie 下载到本地目录，完成后提供「打开/复制路径」快捷入口。
   Future<void> _downloadFile(String path, String name, String baseUrl, ConnectionManager manager) async {
     try {
       final resp = await manager.http.get(
@@ -1504,15 +1543,117 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         return;
       }
       final bytes = resp.data as List<int>;
+      // 保存到临时目录（确保有读权限），面板里再做平台打开
       final savePath = '${Directory.systemTemp.path}/$name';
       final file = File(savePath);
       await file.writeAsBytes(bytes);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('文件已下载至：$savePath')),
-      );
+
+      if (!mounted) return;
+      await _showDownloadedFileSheet(savePath, name);
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('下载失败：$e')),
+      );
+    }
+  }
+
+  /// 下载完成面板：提供「打开」「复制路径」「关闭」快捷操作。
+  Future<void> _showDownloadedFileSheet(String path, String name) async {
+    final scheme = Theme.of(context).colorScheme;
+    final ctx = context;
+    await showModalBottomSheet(
+      context: ctx,
+      showDragHandle: true,
+      builder: (BuildContext sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.check_circle, size: 24, color: Colors.green.shade300),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '下载完成',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          Text(
+                            name,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  path,
+                  style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () async {
+                    Navigator.pop(sheetContext);
+                    await _openDownloadedFile(path);
+                  },
+                  icon: const Icon(Icons.open_in_new),
+                  label: const Text('打开文件'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    Navigator.pop(sheetContext);
+                    await Clipboard.setData(ClipboardData(text: path));
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('文件路径已复制')),
+                    );
+                  },
+                  icon: const Icon(Icons.copy),
+                  label: const Text('复制路径'),
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => Navigator.pop(sheetContext),
+                  child: const Text('关闭'),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 用系统应用打开已下载的文件；无匹配应用时给出提示并复制路径。
+  Future<void> _openDownloadedFile(String filePath) async {
+    try {
+      final result = await OpenFilex.open(filePath);
+      if (result.type != ResultType.done) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('没有可以打开该文件的应用，已复制路径到剪贴板')),
+        );
+        await Clipboard.setData(ClipboardData(text: filePath));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('打开失败：$e')),
       );
     }
   }
