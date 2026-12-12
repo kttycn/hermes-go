@@ -1495,32 +1495,64 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   Future<void> _showMarkdownPreview(String name, String text, bool truncated) async {
     final scheme = Theme.of(context).colorScheme;
     final displayText = truncated ? '$text\n\n… [内容已截断]' : text;
-    await showDialog<void>(
-      context: context,
-      builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          title: Row(
-            children: [
-              Icon(Icons.description, size: 24, color: scheme.primary),
-              const Spacer(),
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('退出'),
-                style: TextButton.styleFrom(foregroundColor: scheme.onSurface),
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext routeContext) {
+          return Scaffold(
+            appBar: AppBar(
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(routeContext),
               ),
-            ],
-          ),
-          content: SelectableText(
-            displayText,
-            style: TextStyle(
-              fontSize: 15,
-              fontFamily: 'monospace',
-              color: scheme.onSurface,
+              title: Text(name, style: const TextStyle(fontWeight: FontWeight.w500)),
+              centerTitle: false,
+              actions: [
+                IconButton(
+                  icon: const Icon(Icons.copy),
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: displayText));
+                    ScaffoldMessenger.of(routeContext).showSnackBar(
+                      const SnackBar(content: Text('Markdown 内容已复制')),
+                    );
+                  },
+                ),
+              ],
             ),
-          ),
-          actions: [],
-        );
-      },
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: MarkdownBody(
+                data: displayText,
+                styleSheet: MarkdownStyleSheet(
+                  p: TextStyle(fontSize: 15, height: 1.6, color: scheme.onSurface),
+                  h1: TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                    color: scheme.onSurface,
+                  ),
+                  h2: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                    color: scheme.onSurface,
+                  ),
+                  h3: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    color: scheme.onSurface,
+                  ),
+                  code: TextStyle(
+                    fontSize: 13,
+                    fontFamily: 'monospace',
+                    backgroundColor: scheme.surfaceContainerHighest.withAlpha(80),
+                  ),
+                  strong: TextStyle(fontWeight: FontWeight.bold),
+                  em: TextStyle(fontStyle: FontStyle.italic),
+                  a: TextStyle(color: scheme.primary, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 
