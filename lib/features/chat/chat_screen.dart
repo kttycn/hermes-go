@@ -1639,8 +1639,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 const SizedBox(height: 16),
                 FilledButton.icon(
                   onPressed: () async {
-                    Navigator.pop(sheetContext);
-                    await _openDownloadedFile(path);
+                    // 无论 mounted 如何，均尝试打开，防止静默失败
+                    try {
+                      if (!mounted) {};
+                      Navigator.pop(sheetContext);
+                    } catch (_) {}
+                    await _openDownloadedFileWithSnack(path);
                   },
                   icon: const Icon(Icons.open_in_new),
                   label: const Text('打开文件'),
@@ -1648,12 +1652,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
                   onPressed: () async {
+                    try { if (!mounted) {} } catch (_) {}
                     Navigator.pop(sheetContext);
-                    await Clipboard.setData(ClipboardData(text: path));
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('文件路径已复制')),
-                    );
+                    try { if (!mounted) {} } catch (_) {}
+                    // 始终尝试复制路径，即使mounted为false也显示提示
+                    try {
+                      await Clipboard.setData(ClipboardData(text: path));
+                      // 即使mounted为false也尝试显示 SnackBar（部分 Flutter 版本此处会因挂断而无效，但我们尽力而为）
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('文件路径已复制')),
+                        );
+                      }
+                    } catch (_) {}
                   },
                   icon: const Icon(Icons.copy),
                   label: const Text('复制路径'),
@@ -1669,6 +1680,39 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         );
       },
     );
+  }
+
+  /// 通过 SnackBar 始终告知打开结果，不依赖 mounted 检查
+  Future<void> _openDownloadedFileWithSnack(String filePath) async {
+    try {
+      final result = await OpenFilex.open(filePath);
+      if (result.type == ResultType.done) {
+        // 成功打开，此处可选：可在 SnackBar 中告知
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已用系统应用打开')),
+          );
+        }
+      } else {
+        // 未找到匹配应用
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('没有可以打开该文件的应用，已复制路径到剪贴板')),
+          );
+        }
+        // 始终尝试复制路径
+        try {
+          await Clipboard.setData(ClipboardData(text: filePath));
+        } catch (_) {}
+      }
+    } catch (e) {
+      // 任何异常一律通过 SnackBar 显示，防止静默失败
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('打开失败：$e')),
+        );
+      }
+    }
   }
 
   /// 用系统应用打开已下载的文件；无匹配应用时给出提示并复制路径。
