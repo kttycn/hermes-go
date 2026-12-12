@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
@@ -10,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_latency.dart';
+import '../../core/media_tag.dart';
 
 /// 单条会话消息。不可变，流式更新时通过 copyWith 产生新实例。
 class ChatMessage {
@@ -1224,7 +1226,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // assistant 历史/完成后的消息：按 Markdown 渲染（MarkdownBody 无自带滚动视口，
     // 可安全嵌入消息 ListView）。
     final scheme = Theme.of(context).colorScheme;
-    return MarkdownBody(
+    final markdown = MarkdownBody(
       data: displayText,
       styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
         a: TextStyle(color: scheme.primary),
@@ -1249,6 +1251,243 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         ),
         tableBorder: TableBorder.all(color: scheme.outlineVariant),
       ),
+    );
+
+    // MEDIA: 标签：在 Markdown 气泡后渲染可点击的文件卡片
+    final mediaTags = MediaTagHandler.extractTags(displayText);
+    if (mediaTags.isEmpty) {
+      return markdown;
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        markdown,
+        for (final tag in mediaTags)
+          _buildMediaFileCard(tag),
+      ],
+    );
+  }
+
+  /// 远程文件卡片：展示 MEDIA: 标签指向的文件，点击后打开文件查看器。
+  Widget _buildMediaFileCard(MediaTag tag) {
+    final scheme = Theme.of(context).colorScheme;
+    final name = MediaTagHandler.fileName(tag.path);
+    final mime = MediaTagHandler.mimeForPath(tag.path);
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: () => _openRemoteFile(tag.path),
+        child: Row(
+          children: [
+            Icon(_mediaFileIcon(mime), size: 22, color: scheme.primary),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  Text(
+                    mime,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Icon(Icons.open_in_new, size: 18, color: scheme.primary),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 文件类型图标
+  IconData _mediaFileIcon(String mime) {
+    if (mime.contains('pdf')) return Icons.picture_as_pdf;
+    if (mime.contains('markdown') || mime.contains('text')) return Icons.description;
+    if (mime.contains('apk')) return Icons.android;
+    if (mime.contains('json')) return Icons.code;
+    if (mime.contains('image')) return Icons.image;
+    if (mime.contains('html')) return Icons.language;
+    return Icons.insert_drive_file;
+  }
+
+  /// 打开远程文件：通过当前连接的网关查询文件信息，再打开查看器。
+  Future<void> _openRemoteFile(String path) async {
+    final manager = ref.read(connectionProvider);
+    final config = manager.config;
+    if (config == null || !manager.isConnected) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('未连接到服务器，无法打开文件')),
+      );
+      return;
+    }
+
+    try {
+      // 通过 dashboard /api/fs/read-text 探测文件可读性
+      final resp = await manager.http.get(
+        '${config.baseUrl}/api/fs/read-text',
+        queryParameters: {'path': path},
+        options: Options(validateStatus: (s) => s != null && s >= 200 && s < 300),
+      );
+      if (resp.statusCode != 200 || resp.data is! Map) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('无法获取文件信息，可能路径不存在或无访问权限')),
+        );
+        return;
+      }
+
+      final name = resp.data['name'] as String? ?? MediaTagHandler.fileName(path);
+      final size = resp.data['byteSize'] as int? ?? 0;
+      final mime = resp.data['mimeType'] as String? ?? MediaTagHandler.mimeForPath(path);
+      final text = resp.data['text'] as String? ?? '';
+      final isBinary = resp.data['binary'] as bool? ?? false;
+      final truncated = resp.data['truncated'] as bool? ?? false;
+
+      final ctx = context;
+      await showModalBottomSheet(
+        context: ctx,
+        showDragHandle: true,
+        builder: (BuildContext context) {
+          final scheme = Theme.of(context).colorScheme;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Icon(_mediaFileIcon(mime), size: 28, color: scheme.primary),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              name,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                            Text(
+                              _formatSize(size),
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  if (!isBinary) ...[
+                    FilledButton.icon(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        _showFileContentDialog(name, text, truncated, mime);
+                      },
+                      icon: const Icon(Icons.visibility),
+                      label: const Text('预览'),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      _downloadFile(path, name, config.baseUrl, manager);
+                    },
+                    icon: const Icon(Icons.download),
+                    label: const Text('下载'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('取消'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('打开失败：$e')),
+      );
+    }
+  }
+
+  /// 格式文件大小
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  }
+
+  /// 显示文本预览对话框
+  Future<void> _showFileContentDialog(String name, String text, bool truncated, String mime) async {
+    final scheme = Theme.of(context).colorScheme;
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(_mediaFileIcon(mime), size: 20, color: scheme.primary),
+              const SizedBox(width: 8),
+              Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: SelectableText(
+              truncated ? '$text\n… [截断]' : text,
+              style: TextStyle(
+                fontSize: 13,
+                fontFamily: 'monospace',
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
+          ],
+        );
+      },
+    );
+  }
+
+  /// 下载文件：打开系统浏览器下载 URL
+  Future<void> _downloadFile(String path, String name, String baseUrl, ConnectionManager manager) async {
+    final url = '$baseUrl/api/fs/download?path=${Uri.encodeQueryComponent(path)}';
+    await Clipboard.setData(ClipboardData(text: url));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('下载链接已复制到剪贴板')),
     );
   }
 
