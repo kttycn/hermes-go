@@ -30,6 +30,9 @@ class ConnectionManager extends ChangeNotifier {
   /// 暴露 Dio 实例供远程文件查询等场景使用（HTTP 请求沿用登录后的 cookie）。
   Dio get http => _dio;
 
+  /// 登录后保存的 Cookie 头，供需要鉴权的 REST 调用（如 /api/fs/*）携带。
+  String? get cookieHeader => _cookieHeader;
+
   ConnectionConfig? _config;
   bool _connected = false;
   bool _manualDisconnect = false;

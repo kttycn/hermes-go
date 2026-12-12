@@ -1344,11 +1344,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
 
     try {
-      // 通过 dashboard /api/fs/read-text 探测文件可读性
+      // 通过 dashboard /api/fs/read-text 探测文件可读性（必须携带登录 Cookie）
       final resp = await manager.http.get(
         '${config.baseUrl}/api/fs/read-text',
         queryParameters: {'path': path},
-        options: Options(validateStatus: (s) => s != null && s >= 200 && s < 300),
+        options: Options(
+          headers: {'Cookie': manager.cookieHeader ?? ''},
+          validateStatus: (s) => s != null && s >= 200 && s < 300,
+        ),
       );
       if (resp.statusCode != 200 || resp.data is! Map) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1482,13 +1485,36 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// 下载文件：打开系统浏览器下载 URL
+  /// 下载文件：通过 Dio 携带 Cookie 下载到本地临时目录
   Future<void> _downloadFile(String path, String name, String baseUrl, ConnectionManager manager) async {
-    final url = '$baseUrl/api/fs/download?path=${Uri.encodeQueryComponent(path)}';
-    await Clipboard.setData(ClipboardData(text: url));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('下载链接已复制到剪贴板')),
-    );
+    try {
+      final resp = await manager.http.get(
+        '$baseUrl/api/fs/download',
+        queryParameters: {'path': path},
+        options: Options(
+          headers: {'Cookie': manager.cookieHeader ?? ''},
+          responseType: ResponseType.bytes,
+          validateStatus: (s) => s != null && s >= 200 && s < 300,
+        ),
+      );
+      if (resp.statusCode != 200 || resp.data is! List<int>) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('下载失败：服务器未返回文件数据')),
+        );
+        return;
+      }
+      final bytes = resp.data as List<int>;
+      final savePath = '${Directory.systemTemp.path}/$name';
+      final file = File(savePath);
+      await file.writeAsBytes(bytes);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('文件已下载至：$savePath')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('下载失败：$e')),
+      );
+    }
   }
 
   /// 工具调用卡片：标题（图标+名称+状态+耗时）+ 一行意图 + 一行结果摘要，
