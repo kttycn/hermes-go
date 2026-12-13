@@ -275,8 +275,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   int? _streamingIndex;
 
   /// resume 返回的短 session_id，用于 submitPrompt
-  /// session.list 返回长 ID (如 local-acd7da52...)，但 resume 返回短 ID (如 60ece405)
-  String? _submitSessionId;
+    /// session.list 返回长 ID (如 local-acd7da52...)，但 resume 返回短 ID (如 60ece405)
+    String? _submitSessionId;
+
+    /// 是否正在从服务端历史同步缺失的 user 消息（防止并发重复拉取）。
+    bool _syncingUserPrompts = false;
 
   /// 进入会话时那次 resume 的 future：发送前要先等它拿到短 submit id。
   Future<void>? _resumeFuture;
@@ -2550,6 +2553,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       });
       unawaited(_writeMsgCache());
       _scrollToBottom();
+      // 服务器不广播 user.message 事件：从会话历史补齐本端缺失的 user prompt，
+      // 这样其它客户端（如 Desktop）发出的 prompt 在本端也能看到。
+      unawaited(_syncUserPromptsFromHistory());
       return;
     }
 
@@ -2743,11 +2749,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           );
         }
         _streamingIndex = null;
-      });
-      unawaited(_writeMsgCache());
-      _scrollToBottom();
-    }
-  }
+              });
+              unawaited(_writeMsgCache());
+              _scrollToBottom();
+              // turn 结束：再从历史同步一次，确保本轮缺失的 user prompt 被补齐
+              // （message.start 时历史可能还没落盘）。
+              unawaited(_syncUserPromptsFromHistory());
+            }
+          }
 
   /// session.usage 事件：tokens_per_s / context_tokens / context_length / cache_hit_pct 等。
   /// 字段可能平铺在 payload，也可能嵌在 payload.usage（状态栏视图）里。
@@ -2857,6 +2866,64 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       if (_scrollController.position.pixels <= 0.5) return;
       _scrollController.jumpTo(0);
     });
+  }
+
+  /// 从服务端会话历史中同步本地缺失的 user 消息。
+  ///
+  /// 服务器的 WebSocket 事件流只广播 assistant 侧的事件
+  /// （message.start / message.delta / message.complete / reasoning.* / tool.*），
+  /// **不广播 user.message 事件**。因此其它客户端（如 Hermes Desktop）发出的
+  /// prompt 在本端不会自动出现——本端只能看到 agent 的处理过程与输出。
+  ///
+  /// 但 `session.resume` 返回的完整会话历史里包含 user 消息，所以在每个新
+  /// turn 开始（message.start）和 turn 结束（message.complete）时主动拉一次
+  /// 历史，把本地缺失的 user prompt 补进来，实现跨客户端的 prompt 可见性。
+  Future<void> _syncUserPromptsFromHistory() async {
+    if (_syncingUserPrompts) return;
+    _syncingUserPrompts = true;
+    try {
+      final manager = ref.read(connectionProvider);
+      final result = await manager.resumeSession(widget.sessionId);
+      final rawMessages =
+          result['messages'] ?? result['history'] ?? result['result'];
+      final history = _parseMessages(rawMessages);
+      if (history.isEmpty) return;
+
+      // 只关心 user 角色的消息。
+      final userPrompts = history.where((m) {
+        final role = m.role.toLowerCase();
+        return (role == 'user' || role == 'human') && m.text.isNotEmpty;
+      }).toList();
+      if (userPrompts.isEmpty) return;
+      if (!mounted) return;
+
+      var inserted = 0;
+      setState(() {
+        for (final prompt in userPrompts) {
+          // 本地已有同文案的 user 消息则跳过（自己发的 prompt 已在本地记录）。
+          final exists = _messages.any((m) {
+            final role = m.role.toLowerCase();
+            return (role == 'user' || role == 'human') && m.text == prompt.text;
+          });
+          if (exists) continue;
+          // 插到流式 assistant 消息之前，保持 user → assistant 的顺序。
+          final insertAt = (_streamingIndex ?? _messages.length)
+              .clamp(0, _messages.length);
+          _messages.insert(insertAt, prompt);
+          // 插入后流式索引后移一位。
+          if (_streamingIndex != null) _streamingIndex = _streamingIndex! + 1;
+          inserted++;
+        }
+      });
+      if (inserted > 0) {
+        unawaited(_writeMsgCache());
+        _scrollToBottom();
+      }
+    } catch (_) {
+      // 同步失败不影响主流程：assistant 的处理过程与输出照常显示。
+    } finally {
+      _syncingUserPrompts = false;
+    }
   }
 
   Future<void> _resume() async {
