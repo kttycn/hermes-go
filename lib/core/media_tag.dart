@@ -8,8 +8,12 @@ class MediaTagHandler {
   static List<MediaTag> extractTags(String text) {
     final tags = <MediaTag>[];
     for (final match in _mediaTagRegex.allMatches(text)) {
-      final path = match.group(1);
-      tags.add(MediaTag(original: match.group(0)!, path: path!));
+      final path = match.group(1)!;
+      // 过滤模板变量占位符（如 {safe_path}、{path}）：LLM 可能在回复文本中
+      // 直接写出 MEDIA:{safe_path} 作为说明/模板，这不是真实文件路径，
+      // 不应渲染为文件卡片（否则会与 desktop 不一致且点击报 404）。
+      if (path.contains('{') || path.contains('}')) continue;
+      tags.add(MediaTag(original: match.group(0)!, path: path));
     }
     return tags;
   }
@@ -41,6 +45,8 @@ class MediaTagHandler {
 
   static bool isPathSafe(String path) {
     if (path.isEmpty) return false;
+    // 拒绝包含模板语法的路径（如 {safe_path}）：不是真实文件路径
+    if (path.contains('{') || path.contains('}')) return false;
     if (!path.startsWith('/') && !path.startsWith(String.fromCharCode(92))) {
       return false;
     }
