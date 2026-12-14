@@ -1230,9 +1230,34 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     // assistant 历史/完成后的消息：按 Markdown 渲染（MarkdownBody 无自带滚动视口，
     // 可安全嵌入消息 ListView）。
+
+    // MEDIA: 标签：在 Markdown 气泡后渲染可点击的文件卡片，避免裸文本重复
+    final mediaTags = MediaTagHandler.extractTags(displayText);
+    final meta = MediaTagHandler.extractCaptionAndSize(displayText);
+
+    // 从 displayText 中剥离 MEDIA: 行，只保留普通文本用于 Markdown 渲染
+    final cleanText = _stripMediaTags(displayText);
+
+    if (mediaTags.isEmpty) {
+      return _buildMarkdownBody(displayText);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // 只用剥离后的文本渲染 Markdown，避免 MEDIA: 行作为裸文本出现
+        if (cleanText.trim().isNotEmpty) _buildMarkdownBody(cleanText),
+        for (final tag in mediaTags)
+          _buildMediaFileCard(tag, meta: meta),
+      ],
+    );
+  }
+
+  /// Markdown 正文渲染：统一气泡内 Markdown 样式。
+  Widget _buildMarkdownBody(String data) {
     final scheme = Theme.of(context).colorScheme;
-    final markdown = MarkdownBody(
-      data: displayText,
+    return MarkdownBody(
+      data: data,
       styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
         a: TextStyle(color: scheme.primary),
         p: TextStyle(fontSize: 14, height: 1.5, color: scheme.onSurface),
@@ -1257,28 +1282,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         tableBorder: TableBorder.all(color: scheme.outlineVariant),
       ),
     );
+  }
 
-    // MEDIA: 标签：在 Markdown 气泡后渲染可点击的文件卡片
-    final mediaTags = MediaTagHandler.extractTags(displayText);
-    if (mediaTags.isEmpty) {
-      return markdown;
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        markdown,
-        for (final tag in mediaTags)
-          _buildMediaFileCard(tag),
-      ],
-    );
+  /// 从文本中移除 MEDIA: 所在的行，返回清理后的文本
+  String _stripMediaTags(String text) {
+    final regex = RegExp(r'^MEDIA:[^\s]+\s*', multiLine: true);
+    return text.replaceAllMapped(regex, (_) => '');
   }
 
   /// 远程文件卡片：展示 MEDIA: 标签指向的文件，点击后打开文件查看器。
-  Widget _buildMediaFileCard(MediaTag tag) {
+  Widget _buildMediaFileCard(MediaTag tag, {Map<String, dynamic>? meta}) {
     final scheme = Theme.of(context).colorScheme;
     final name = MediaTagHandler.fileName(tag.path);
     final mime = MediaTagHandler.mimeForPath(tag.path);
+    final caption = meta?['caption'] as String?;
+    final size = meta?['size'] as int?;
 
     return Container(
       width: double.infinity,
@@ -1309,13 +1327,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                       color: scheme.onSurface,
                     ),
                   ),
-                  Text(
-                    mime,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: scheme.onSurfaceVariant,
+                  if (caption != null)
+                    Text(
+                      caption,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontStyle: FontStyle.italic,
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
-                  ),
+                  if (size != null)
+                    Text(
+                      _formatSize(size),
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  if (caption == null && size == null)
+                    Text(
+                      mime,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -1485,6 +1522,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     ),
                     const SizedBox(height: 8),
                   ],
+                  // 图片文件：read-text 会标记为 binary，这里提供「查看图片」入口
+                  if (_isViewableImage(mime)) ...[
+                    FilledButton.icon(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        _viewRemoteImage(path, name, config.baseUrl, manager);
+                      },
+                      icon: const Icon(Icons.image),
+                      label: const Text('查看图片'),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                   FilledButton.icon(
                     onPressed: () {
                       Navigator.pop(context);
@@ -1511,6 +1560,92 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
+  /// 是否为可直接预览的图片类型（SVG 走文本渲染，不在此列）。
+  bool _isViewableImage(String mime) {
+    if (!mime.startsWith('image/')) return false;
+    return mime != 'image/svg+xml';
+  }
+
+  /// 查看远程图片：下载字节写入临时文件，再打开全屏图片预览页（支持缩放/平移）。
+  Future<void> _viewRemoteImage(
+    String path,
+    String name,
+    String baseUrl,
+    ConnectionManager manager,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      // 确保登录 Cookie 有效，否则 /api/fs/download 会返回 401。
+      if (manager.cookieHeader == null || manager.cookieHeader!.isEmpty) {
+        final ok = await manager.ensureAuthenticated();
+        if (!ok) {
+          if (!mounted) return;
+          messenger.showSnackBar(
+            const SnackBar(content: Text('登录已失效，请重新连接后再查看图片')),
+          );
+          return;
+        }
+      }
+
+      final resp = await manager.http.get(
+        '$baseUrl/api/fs/download',
+        queryParameters: {'path': path},
+        options: Options(
+          headers: {'Cookie': manager.cookieHeader ?? ''},
+          responseType: ResponseType.bytes,
+          validateStatus: (s) => s != null && s >= 200 && s < 300,
+        ),
+      );
+      if (resp.statusCode != 200 || resp.data is! List<int>) {
+        if (!mounted) return;
+        messenger.showSnackBar(
+          const SnackBar(content: Text('图片下载失败，无法预览')),
+        );
+        return;
+      }
+      final bytes = resp.data as List<int>;
+
+      // 写入系统临时目录，带时间戳避免同名覆盖
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      final safeName = name.replaceAll(RegExp(r'[^\w.\-]'), '_');
+      final tempPath = '${Directory.systemTemp.path}${Platform.pathSeparator}${stamp}_$safeName';
+      final file = File(tempPath);
+      await file.writeAsBytes(bytes);
+
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (BuildContext ctx) => Scaffold(
+            backgroundColor: Colors.black,
+            appBar: AppBar(
+              backgroundColor: Colors.black54,
+              foregroundColor: Colors.white,
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(ctx),
+              ),
+              title: Text(name),
+            ),
+            body: Center(
+              child: InteractiveViewer(
+                maxScale: 6,
+                child: Image.file(
+                  file,
+                  fit: BoxFit.contain,
+                  errorBuilder: (context, error, stackTrace) =>
+                      const Text('图片加载失败', style: TextStyle(color: Colors.white)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text('图片预览失败：$e')));
+    }
+  }
+
   /// 格式文件大小
   String _formatSize(int bytes) {
     if (bytes < 1024) return '$bytes B';
@@ -1525,6 +1660,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       await _showMarkdownPreview(name, text, truncated);
       return;
     }
+    // HTML 没有内置渲染器（不引入 webview 依赖），以源码形式展示并加标签说明
+    final isHtml = mime == 'text/html' || name.toLowerCase().endsWith('.html') || name.toLowerCase().endsWith('.htm');
     final scheme = Theme.of(context).colorScheme;
     await showDialog<void>(
       context: context,
@@ -1535,6 +1672,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               Icon(_mediaFileIcon(mime), size: 20, color: scheme.primary),
               const SizedBox(width: 8),
               Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
+              if (isHtml) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: scheme.secondaryContainer,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    'HTML 源码',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: scheme.onSecondaryContainer,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
           content: SingleChildScrollView(
@@ -1944,8 +2098,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           if (expanded) ...[
             if (tc.argsDisplay.trim().isNotEmpty)
               _buildToolDetail('参数', tc.argsDisplay),
+            // 完整输出：剥离 MEDIA: 行，避免路径以裸文本重复出现（多余链接），
+            // 改为渲染可点击的文件卡片。
             if (tc.resultDisplay.trim().isNotEmpty)
-              _buildToolDetail('完整输出', tc.resultDisplay),
+              ..._buildResultDetailWithMedia(tc.resultDisplay),
           ],
           if (tc.imagePath != null && tc.imagePath!.isNotEmpty)
             Padding(
@@ -1965,6 +2121,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         ],
       ),
     );
+  }
+
+  /// 工具展开时「完整输出」区块：若结果含 MEDIA: 标签，先剥离标签行，
+  /// 再渲染可点击的文件卡片，避免路径以裸文本重复出现（多余链接）。
+  List<Widget> _buildResultDetailWithMedia(String content) {
+    final tags = MediaTagHandler.extractTags(content);
+    if (tags.isEmpty) {
+      return [_buildToolDetail('完整输出', content)];
+    }
+    final meta = MediaTagHandler.extractCaptionAndSize(content);
+    return [
+      _buildToolDetail('完整输出', _stripMediaTags(content)),
+      for (final tag in tags) _buildMediaFileCard(tag, meta: meta),
+    ];
   }
 
   /// 展开后的参数/输出详情：等宽字体、可选中复制，限高内部滚动避免撑爆时间线。
