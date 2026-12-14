@@ -90,6 +90,32 @@ void main() {
     }
   }
 
+  // 测试8: 内联代码中的 `MEDIA:` 不应被匹配（行首锚定）
+  {
+    final tags = MediaTagHandler.extractTags(
+        '直接在回复中输出 `MEDIA:` 标签——客户端会检测到。');
+    if (tags.isEmpty) {
+      print('✓ 测试8: 内联代码 `MEDIA:` 不被误匹配');
+      pass++;
+    } else {
+      print('✗ 测试8: 内联代码 `MEDIA:` 被误匹配，返回 ${tags.length} 个 tag');
+      fail++;
+    }
+  }
+
+  // 测试9: 内联 MEDIA: + 真实标签混合，只匹配行首的真实标签
+  {
+    final tags = MediaTagHandler.extractTags(
+        '输出 `MEDIA:` 标签即可。\nMEDIA:C:\\Users\\admin\\test.txt');
+    if (tags.length == 1 && tags[0].path == 'C:\\Users\\admin\\test.txt') {
+      print('✓ 测试9: 内联 MEDIA: 不误匹配，行首真实标签正确提取');
+      pass++;
+    } else {
+      print('✗ 测试9: 混合内容处理错误，tags=$tags');
+      fail++;
+    }
+  }
+
   print('\n结果: ${pass} 通过, ${fail} 失败');
   if (fail > 0) {
     print('\n*** 测试未全部通过 ***');

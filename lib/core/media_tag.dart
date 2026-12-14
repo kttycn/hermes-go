@@ -3,7 +3,10 @@
 /// 处理 MEDIA:/path/to/file 标签：解析、安全校验、远程文件元信息查询。
 /// MIME 类型映射参考 dsh-go 的 `_mimes` 实现，覆盖 50+ 种常见扩展名。
 class MediaTagHandler {
-  static final RegExp _mediaTagRegex = RegExp(r'MEDIA:([^\s]+)');
+  // 行首锚定：只匹配独立成行的 MEDIA: 标签，避免匹配正文中内联代码
+  // 提到的 `MEDIA:`（如反引号包裹的 `MEDIA:` 标签），否则会把 `MEDIA:`
+  // 后紧跟的非空白字符（如反引号）误提取为路径，渲染出无效文件卡片。
+  static final RegExp _mediaTagRegex = RegExp(r'^MEDIA:([^\s]+)', multiLine: true);
 
   static List<MediaTag> extractTags(String text) {
     final tags = <MediaTag>[];
