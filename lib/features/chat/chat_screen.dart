@@ -3303,6 +3303,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       if (mounted) setState(() => _sending = false);
       // 发送后输入框置空，草稿已持久化清空。
       _inputController.clear();
+      // 全屏输入模式提交后自动退出全屏，回到普通输入模式。
+      if (_fullScreenInput) setState(() => _fullScreenInput = false);
     }
   }
 
