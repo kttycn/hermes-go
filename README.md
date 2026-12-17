@@ -1,6 +1,7 @@
 # Hermes go
 
 Hermes go 是 Hermes Agent 的 Flutter Android 客户端，可在手机上管理连接、查看会话并进行实时对话。
+
 hermes go交流群:1138184536
 
 ## 首页截图
